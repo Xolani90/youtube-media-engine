@@ -72,10 +72,10 @@ function seedContentVersion(storage, { state = 'PRODUCTION_READY', body = 'This 
   return { contentBriefId, scriptId, contentVersionId };
 }
 
-/** Creates a real on-disk PNG fixture (via FFmpeg) so the renderer has actual visual asset files to consume, not just DB rows. */
+/** Creates a real on-disk PNG fixture (via FFmpeg) so the renderer has actual visual asset files to consume, not just DB rows. Patterned, not a flat colour: the blocking video QC rightly rejects a flat still held under narration. `color` only varies the hue. */
 function makeFixtureImage(dir, name, color) {
   const location = path.join(dir, name);
-  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `color=c=${color}:s=64x64:d=1`, '-frames:v', '1', '-y', location], {
+  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `testsrc2=s=64x64:d=1,hue=h=${(color.charCodeAt(0) * 37) % 360}`, '-frames:v', '1', '-y', location], {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   return location;

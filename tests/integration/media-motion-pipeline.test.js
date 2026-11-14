@@ -264,10 +264,11 @@ test('short-form derivative consumes the RECORDED motion descriptors (no re-deri
   ctx.cleanup();
 
   const plain = await setup();
-  const l2 = withEnv('KEN_BURNS_MOTION', 'off', () => runMediaProduction({ storage: plain.storage, contentBriefId: plain.contentBriefId, artifactsDir: plain.dirs.media }));
+  // Motionless held stills are exactly what the blocking video QC rejects; this test is about motion descriptors, so QC is off here.
+  const l2 = withEnv('VIDEO_QC', 'off', () => withEnv('KEN_BURNS_MOTION', 'off', () => runMediaProduction({ storage: plain.storage, contentBriefId: plain.contentBriefId, artifactsDir: plain.dirs.media })));
   assert.equal(l2.outcome, 'RENDERED');
   // Even with the toggle back ON, the short-form of a motionless source re-derives nothing.
-  const s2 = withEnv('KEN_BURNS_MOTION', 'on', () => runShortFormProduction({ storage: plain.storage, contentBriefId: plain.contentBriefId, artifactsDir: plain.dirs.media }));
+  const s2 = withEnv('VIDEO_QC', 'off', () => withEnv('KEN_BURNS_MOTION', 'on', () => runShortFormProduction({ storage: plain.storage, contentBriefId: plain.contentBriefId, artifactsDir: plain.dirs.media })));
   assert.equal(s2.outcome, 'RENDERED');
   assert.ok(JSON.parse(s2.mediaArtifact.render_spec_json).visual_timing.every((s) => !('motion' in s)));
   plain.cleanup();

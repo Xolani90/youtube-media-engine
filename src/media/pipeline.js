@@ -19,6 +19,7 @@ import { resolveShortFormMusic } from './shortMusic.js';
 import { selectMusicAsset, resolveMusicMixEnabled, resolveMixParams, probeMusicFile } from './audioMix.js';
 import { resolveMotionEnabled, annotateTimingWithMotion, prepareMotionClips } from './motion.js';
 import { validateMediaArtifact } from './validate.js';
+import { runVideoQcGate, summarizeVideoQc, writeVideoQcReport, writeFailedVideoQcReport } from './videoQcGate.js';
 import { analyzeMediaQa, resolveMediaQaEnabled, writeQaReportArtifact } from './qaWorker.js';
 import { resolveFinishProfile, resolveRenderSize, finishRenderedVideo, FINISH_PROFILE } from './finish.js';
 import { mediaDir, finalizeArtifact, sha256File } from './artifactStore.js';
@@ -38,6 +39,29 @@ function logDecision(storage, { runId = null, subjectType, subjectId, decision, 
     [id, runId, subjectType, subjectId, decision, reason, nowISO(), MEDIA_STAGE]
   );
   return id;
+}
+
+/**
+ * Blocking video QC on the validated, not-yet-promoted bytes. Returns null when VIDEO_QC=off,
+ * otherwise the gate result ({ result, analysedSha256, blocked }). Never throws.
+ */
+function runBlockingVideoQc(videoPath, stage) {
+  try { return runVideoQcGate(videoPath, stage); } catch (err) {
+    return { blocked: true, analysedSha256: null, result: { profile: stage, verdict: 'ERROR', passed: false, blocking: ['qc_gate_crashed'], warnings: [], defects: [], error: String(err?.message ?? err).slice(0, 500) } };
+  }
+}
+
+/** Records the checksum-bound QC report beside the promoted artifact plus one decision_log row. Evidence only; never throws. */
+function recordVideoQc(storage, { runId, contentVersionId, gate, artifactPath, filename }, nowISO) {
+  if (!gate) return;
+  try {
+    const w = writeVideoQcReport({ dir: path.dirname(artifactPath), filename, result: gate.result, analysedSha256: gate.analysedSha256, artifactPath });
+    logDecision(storage, {
+      runId, subjectType: 'content_version', subjectId: contentVersionId,
+      decision: w.written ? DECISION_LOG_DECISION.VIDEO_QC_RECORDED : DECISION_LOG_DECISION.VIDEO_QC_NOT_RECORDED,
+      reason: w.written ? `artifact_${w.artifactChecksum}_report_${w.checksum}_${summarizeVideoQc(gate.result)}`.slice(0, 500) : `video_qc_report_${w.reason}`
+    }, nowISO);
+  } catch { /* evidence-only */ }
 }
 
 /**
@@ -559,6 +583,17 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
     );
   }
 
+  // Blocking video QC on the validated, not-yet-promoted bytes. A blocked render is deleted, never promoted.
+  const videoQc = runBlockingVideoQc(finalVideoTmpPath, 'long_form');
+  if (videoQc?.blocked) {
+    writeFailedVideoQcReport({ dir: path.dirname(finalVideoPath), filename: 'video-qc.failed.json', result: videoQc.result });
+    fs.rmSync(finalVideoTmpPath, { force: true });
+    return failWith(
+      OUTCOME.VALIDATION_FAILED, DECISION_LOG_DECISION.VIDEO_QC_BLOCKED,
+      `video_qc_blocked_${summarizeVideoQc(videoQc.result)}`, `video_qc_blocked_${videoQc.result.blocking.join(',')}`
+    );
+  }
+
   // Diagnostic QA on the validated, not-yet-promoted bytes (evidence only).
   const qa = runDiagnosticQa(finalVideoTmpPath, { stage: 'long_form', kenBurnsMotion: resolveMotionEnabled(), music_attached: musicMix !== null });
 
@@ -620,6 +655,7 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
     return { outcome: OUTCOME.ALREADY_RENDERED, mediaArtifact: existing ?? null, ...(asr ? { asr } : {}) };
   }
 
+  recordVideoQc(storage, { runId, contentVersionId: contentVersion.id, gate: videoQc, artifactPath: finalVideoPath, filename: 'video-qc.json' }, nowISO);
   recordDiagnosticQa(storage, { runId, contentVersionId: contentVersion.id, qa, artifactPath: finalVideoPath, filename: 'media-qa.json', sceneReport }, nowISO);
   const mediaArtifact = storage.get('SELECT * FROM media_artifacts WHERE id = ?', [outcome.mediaArtifactId]);
   return { outcome: OUTCOME.RENDERED, mediaArtifact, sceneReport, ...(asr ? { asr } : {}) };
@@ -844,6 +880,17 @@ export function runShortFormProduction({ storage, contentBriefId, artifactsDir =
     return { outcome: OUTCOME.VALIDATION_FAILED, reason: validation.reason, mediaArtifact: null };
   }
 
+  const videoQc = runBlockingVideoQc(finalVideoTmpPath, 'short_form');
+  if (videoQc?.blocked) {
+    writeFailedVideoQcReport({ dir: path.dirname(finalVideoPath), filename: 'video-qc-short.failed.json', result: videoQc.result });
+    fs.rmSync(finalVideoTmpPath, { force: true });
+    logDecision(storage, {
+      runId, subjectType: 'content_version', subjectId: contentVersion.id,
+      decision: DECISION_LOG_DECISION.VIDEO_QC_BLOCKED, reason: `short_form_video_qc_blocked_${summarizeVideoQc(videoQc.result)}`
+    }, nowISO);
+    return { outcome: OUTCOME.VALIDATION_FAILED, reason: `video_qc_blocked_${videoQc.result.blocking.join(',')}`, mediaArtifact: null };
+  }
+
   const qa = runDiagnosticQa(finalVideoTmpPath, { stage: 'short_form', kenBurnsMotion: resolveMotionEnabled(), music_attached: shortMusic !== null });
   finalizeArtifact(finalVideoTmpPath, finalVideoPath);
   const artifactChecksum = sha256File(finalVideoPath);
@@ -886,6 +933,7 @@ export function runShortFormProduction({ storage, contentBriefId, artifactsDir =
     return { outcome: OUTCOME.ALREADY_RENDERED, mediaArtifact: existing ?? null };
   }
 
+  recordVideoQc(storage, { runId, contentVersionId: contentVersion.id, gate: videoQc, artifactPath: finalVideoPath, filename: 'video-qc-short.json' }, nowISO);
   recordDiagnosticQa(storage, { runId, contentVersionId: contentVersion.id, qa, artifactPath: finalVideoPath, filename: 'media-qa-short.json' }, nowISO);
   const shortFormArtifact = storage.get('SELECT * FROM short_form_media_artifacts WHERE id = ?', [outcome.shortFormId]);
   return { outcome: OUTCOME.RENDERED, mediaArtifact: shortFormArtifact };

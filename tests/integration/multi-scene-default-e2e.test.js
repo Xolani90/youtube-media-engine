@@ -84,9 +84,10 @@ function seedContent(storage, { visualIdeas = IDEAS, body = SCRIPT } = {}) {
   return { contentBriefId, contentVersionId };
 }
 
+// Patterned, not a flat colour: the blocking video QC rejects a flat still held under narration; `color` only varies the hue.
 function makeImage(dir, name, color) {
   const location = path.join(dir, name);
-  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `color=c=${color}:s=64x64:d=1`, '-frames:v', '1', '-y', location], { stdio: ['ignore', 'pipe', 'pipe'] });
+  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `testsrc2=s=64x64:d=1,hue=h=${(color.charCodeAt(0) * 37) % 360}`, '-frames:v', '1', '-y', location], { stdio: ['ignore', 'pipe', 'pipe'] });
   return location;
 }
 
@@ -235,7 +236,8 @@ test('DEFAULT (no MULTI_SCENE_VISUALS): planned scenes -> distinct verified asse
 // ---------- 2. fallbacks when scene assets are unavailable ----------
 
 test('missing LATER-scene assets: the stage and render still succeed, shorter than planned, and the report says exactly how much', async () => {
-  await withEnv({ MULTI_SCENE_VISUALS: undefined, KEN_BURNS_MOTION: 'off' }, async () => {
+  // Scene-alignment test with motion off (held stills): the blocking video QC would reject that, and is not what this test covers.
+  await withEnv({ MULTI_SCENE_VISUALS: undefined, KEN_BURNS_MOTION: 'off', VIDEO_QC: 'off' }, async () => {
     const world = makeWorld();
     try {
       // Scene 1 and 2 are found; every later query finds nothing.
@@ -267,7 +269,8 @@ test('missing LATER-scene assets: the stage and render still succeed, shorter th
 });
 
 test('only scene 1 acquired (duplicates / nothing found): render succeeds but is reported as NOT narration-aligned, degraded, and QA is not clean', async () => {
-  await withEnv({ MULTI_SCENE_VISUALS: undefined, KEN_BURNS_MOTION: 'off' }, async () => {
+  // Scene-alignment test with motion off (held stills): the blocking video QC would reject that, and is not what this test covers.
+  await withEnv({ MULTI_SCENE_VISUALS: undefined, KEN_BURNS_MOTION: 'off', VIDEO_QC: 'off' }, async () => {
     const world = makeWorld();
     try {
       // Every query returns the SAME image: duplicates are rejected for scenes 2..N.
@@ -348,7 +351,8 @@ test('rights: a scene asset whose bytes change after provisioning is DISPUTED (c
 // ---------- 4. the explicit override ----------
 
 test('MULTI_SCENE_VISUALS=off (explicit override): one asset, cyclic/single timing, reported as multi_scene_disabled and NOT degraded', async () => {
-  await withEnv({ MULTI_SCENE_VISUALS: 'off', KEN_BURNS_MOTION: 'off' }, async () => {
+  // Scene-alignment test with motion off (held stills): the blocking video QC would reject that, and is not what this test covers.
+  await withEnv({ MULTI_SCENE_VISUALS: 'off', KEN_BURNS_MOTION: 'off', VIDEO_QC: 'off' }, async () => {
     const world = makeWorld();
     try {
       const provider = new FixtureProvider(world.assetsDir);

@@ -455,9 +455,10 @@ test('analytics: availability only. Enough SUCCESS snapshots for BOTH formats fl
 
 // ------------------------------------- real media: real ffmpeg + espeak-ng, real production code
 
+// Patterned, not a flat colour: the blocking video QC rejects a flat still held under narration; `color` only varies the hue.
 function makeFixtureImage(dir, name, color) {
   const location = path.join(dir, name);
-  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `color=c=${color}:s=64x64:d=1`, '-frames:v', '1', '-y', location], {
+  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `testsrc2=s=64x64:d=1,hue=h=${(color.charCodeAt(0) * 37) % 360}`, '-frames:v', '1', '-y', location], {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   return location;

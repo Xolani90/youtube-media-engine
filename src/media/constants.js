@@ -65,7 +65,11 @@ export const DECISION_LOG_DECISION = Object.freeze({
   MUSIC_UNAVAILABLE: 'MUSIC_UNAVAILABLE',
   // Diagnostic final-video QA (qaWorker.js): evidence only, never changes the media outcome.
   MEDIA_QA_RECORDED: 'MEDIA_QA_RECORDED',
-  MEDIA_QA_NOT_RECORDED: 'MEDIA_QA_NOT_RECORDED'
+  MEDIA_QA_NOT_RECORDED: 'MEDIA_QA_NOT_RECORDED',
+  // Blocking post-render video QC (videoQcGate.js): a blocked render is never promoted; warnings are evidence only.
+  VIDEO_QC_BLOCKED: 'VIDEO_QC_BLOCKED',
+  VIDEO_QC_RECORDED: 'VIDEO_QC_RECORDED',
+  VIDEO_QC_NOT_RECORDED: 'VIDEO_QC_NOT_RECORDED'
 });
 
 // Asset types the renderer will display as a visual frame. Deliberately

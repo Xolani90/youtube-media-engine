@@ -101,7 +101,8 @@ test('valid output continues through the production path; QA report is bound to 
 test('diagnostic only: a structurally valid but QA-defective render (all-black stills) is STILL RENDERED, with the defect recorded and no retry/quarantine side effects', async () => {
   const ctx = await setup({ stillFilter: 'black' });
   const retryBefore = ctx.storage.get(`SELECT COUNT(*) AS n FROM stage_retry_state`).n;
-  const res = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  // The blocking video QC (VIDEO_QC) would now reject all-black output; this test covers the diagnostic layer alone.
+  const res = withEnv('VIDEO_QC', 'off', () => runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media }));
   assert.equal(res.outcome, 'RENDERED', `new QA findings must not reject a render: ${res.reason}`);
   const row = ctx.storage.get('SELECT * FROM media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]);
   assert.ok(row, 'artifact row persisted');
@@ -112,6 +113,32 @@ test('diagnostic only: a structurally valid but QA-defective render (all-black s
   assert.equal(black.enforced, false);
   assert.equal(ctx.storage.get(`SELECT COUNT(*) AS n FROM stage_retry_state`).n, retryBefore);
   assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VALIDATION_FAILED'`, [ctx.contentVersionId]).length, 0);
+  ctx.cleanup();
+});
+
+test('blocking video QC (default): all-black stills are NOT promoted - VALIDATION_FAILED, no artifact row, failed report kept, no video.mp4 left', async () => {
+  const ctx = await setup({ stillFilter: 'black' });
+  const res = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  assert.equal(res.outcome, 'VALIDATION_FAILED', String(res.reason));
+  assert.match(String(res.reason), /^video_qc_blocked_/);
+  assert.equal(res.mediaArtifact ?? null, null);
+  assert.equal(ctx.storage.get('SELECT COUNT(*) AS n FROM media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]).n, 0);
+  const dir = path.join(ctx.dirs.media, ctx.contentVersionId);
+  assert.equal(fs.existsSync(path.join(dir, 'video.mp4')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'video-qc.failed.json')), true);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_BLOCKED'`, [ctx.contentVersionId]).length, 1);
+  ctx.cleanup();
+});
+
+test('blocking video QC (default): a clean render records a checksum-bound video-qc.json and a VIDEO_QC_RECORDED decision', async () => {
+  const ctx = await setup();
+  const res = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  assert.equal(res.outcome, 'RENDERED', String(res.reason));
+  const row = ctx.storage.get('SELECT * FROM media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]);
+  const rep = JSON.parse(fs.readFileSync(path.join(path.dirname(row.artifact_path), 'video-qc.json'), 'utf8'));
+  assert.equal(rep.artifact_type, 'media_video_qc_report_v1');
+  assert.equal(rep.file.sha256, row.artifact_checksum);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 1);
   ctx.cleanup();
 });
 
