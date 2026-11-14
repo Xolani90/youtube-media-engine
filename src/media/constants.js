@@ -92,6 +92,16 @@ export const RENDER_DEFAULTS = Object.freeze({
   OUTPUT_FORMAT: 'mp4',
   // FFmpeg encoder names (used on the command line).
   VIDEO_ENCODER: 'libx264',
+  // Memory bound for the libx264 INTERMEDIATE encodes (motion clips, concat render). x264's default
+  // (preset medium) holds a 40-frame lookahead buffer; at 1080x1920 that made a single motion-clip encode
+  // peak at 624 MB committed on the 3.8 GB proof machine, where short-form rendering was repeatedly killed
+  // under memory pressure (Run 3, 2026-11-07). Measured on Run 3's real short-form inputs (ffmpeg 9.0.2):
+  //   motion clip 1080x1920: 624 -> 482 MB, SSIM Y 0.98833 -> 0.98830, PSNR 46.04 -> 45.90 dB (min 42.98 -> 43.42)
+  //   motion clip 1280x720:  264 -> 202 MB, SSIM Y 0.97401 -> 0.97516, PSNR 42.41 -> 42.35 dB
+  //   short concat render:   547 -> 418 MB, SSIM Y 0.98879 -> 0.98891, PSNR 46.58 -> 46.62 dB, size +3.9%
+  // Halving the lookahead costs a little rate-control efficiency; CRF 22 (default 23) buys it back, so quality
+  // is unchanged. Resolution, fps, pixel format and the final finishing encode (finish.js) are not affected.
+  X264_INTERMEDIATE_ARGS: Object.freeze(['-crf', '22', '-x264-params', 'rc-lookahead=20']),
   AUDIO_ENCODER: 'aac',
   // Expected FFprobe-reported codec_name values for the encoders above —
   // used at validation time (§10). These are NOT the same strings as the
