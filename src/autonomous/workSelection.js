@@ -1,5 +1,5 @@
 import { BRIEF_STAGE } from '../brief/constants.js';
-import { FORMAT_DECISION, excludingDecisionForProvider } from '../media/formatSelection.js';
+import { FORMAT_DECISION, decisionsExcludingProvider, decisionsExcludingTarget } from '../media/formatSelection.js';
 import { selectEligibleKeyClaims } from '../brief/claims.js';
 import { AssetProvenanceRepository } from '../state/AssetProvenance.js';
 import { VISUAL_ASSET_TYPES, MEDIA_STAGE, DECISION_LOG_DECISION as MEDIA_DECISION } from '../media/constants.js';
@@ -276,24 +276,38 @@ export function selectEligibleRightsVerification(storage) {
     .map((row) => ({ contentBriefId: row.content_brief_id }));
 }
 
+// Latest persisted FORMAT_* decision for a content_versions row (same ordering as
+// formatSelection.getFormatDecision: newest wins, so a reconsidered UNDECIDED is
+// superseded by its replacement). The values are module constants, never input.
+const FORMAT_DECISION_LIST_SQL = Object.values(FORMAT_DECISION).map((d) => `'${d}'`).join(', ');
+function latestFormatDecisionSql() {
+  return `(SELECT d.decision FROM decision_log d
+            WHERE d.subject_type = 'content_version' AND d.subject_id = content_versions.id
+              AND d.decision IN (${FORMAT_DECISION_LIST_SQL})
+            ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1)`;
+}
+
 // Short-form derivative production: the selection domain is PRODUCED or
 // FINAL_COMPLIANCE items that already have a long-form media artifact but no
 // short-form derivative yet. This is an efficiency pre-filter ONLY;
 // runShortFormProduction (src/media/pipeline.js) is the sole authority and
 // is itself idempotent (ALREADY_RENDERED when the row exists). It never
 // transitions content_versions.state.
+// Format decision (formatSelection.js, ADR-0040): an item whose LATEST FORMAT_*
+// decision does not authorise short-form (LONG_FORM_ONLY, UNDECIDED,
+// REVIEW_REQUIRED) gets no new short-form production. formatsForDecision() is
+// the single authority for which decisions those are. An item with no decision
+// stays eligible: the stage itself records the decision.
 export function selectEligibleShortFormProductions(storage) {
+  const excluded = decisionsExcludingTarget('SHORT_FORM');
   return storage
     .all(
       `SELECT content_brief_id FROM content_versions
        WHERE state IN ('PRODUCED', 'FINAL_COMPLIANCE')
        AND id IN (SELECT content_version_id FROM media_artifacts)
        AND id NOT IN (SELECT content_version_id FROM short_form_media_artifacts)
-       AND id NOT IN (
-             SELECT subject_id FROM decision_log
-             WHERE subject_type = 'content_version' AND decision = ?
-           )`,
-      [FORMAT_DECISION.LONG_FORM_ONLY]
+       AND COALESCE(${latestFormatDecisionSql()}, '') NOT IN (${excluded.map(() => '?').join(', ')})`,
+      excluded
     )
     .map((row) => ({ contentBriefId: row.content_brief_id }));
 }
@@ -376,11 +390,20 @@ export function selectEligiblePublications(storage, provider = 'youtube') {
   // provider)) -- a YouTube quarantine must never exclude Facebook
   // selection, and vice versa; each provider retries/quarantines
   // independently.
-  // Format decision (formatSelection.js): a FORMAT_* decision that excludes THIS
-  // provider's target removes only items with no publications row for this
+  // Format decision (formatSelection.js, ADR-0040). The item's LATEST FORMAT_*
+  // decision is checked against THIS provider's publication target using
+  // formatsForDecision() as the single authority:
+  //   short-form providers (youtube_shorts, tiktok, facebook_reels) are excluded
+  //     by LONG_FORM_ONLY, UNDECIDED and REVIEW_REQUIRED;
+  //   long-form providers (youtube, mock, ...) are excluded by SHORT_FORM_ONLY
+  //     and REVIEW_REQUIRED only. UNDECIDED (a missing format signal) does NOT
+  //     block long-form: format decisions govern format eligibility, not
+  //     content compliance, and Gate 2 / D-C2 / rights stay the publication gates.
+  // The exclusion removes only items with no publications row for this
   // provider. An existing row (PENDING / AMBIGUOUS / retryable FAILED) must stay
   // selectable so the pipeline can still reconcile an attempt made before, or
   // despite, the decision -- an AMBIGUOUS upload may really be live.
+  const excludedDecisions = decisionsExcludingProvider(provider);
   return storage
     .all(
       `SELECT content_brief_id FROM content_versions
@@ -395,12 +418,11 @@ export function selectEligiblePublications(storage, provider = 'youtube') {
              WHERE stage = 'PUBLICATION' AND provider = ? AND quarantined_at IS NOT NULL
            )
        AND id NOT IN (SELECT content_version_id FROM publications WHERE status = 'FAILED' AND failure_reason = 'VISIBILITY_MISMATCH')
-       AND id NOT IN (
-             SELECT subject_id FROM decision_log
-             WHERE subject_type = 'content_version' AND decision = ?
-               AND subject_id NOT IN (SELECT content_version_id FROM publications WHERE provider = ?)
+       AND NOT (
+             COALESCE(${latestFormatDecisionSql()}, '') IN (${excludedDecisions.map(() => '?').join(', ')})
+             AND id NOT IN (SELECT content_version_id FROM publications WHERE provider = ?)
            )`,
-      [provider, provider, excludingDecisionForProvider(provider), provider]
+      [provider, provider, ...excludedDecisions, provider]
     )
     .map((row) => ({ contentBriefId: row.content_brief_id }));
 }

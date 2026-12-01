@@ -8,6 +8,7 @@ import { selectDiversePortfolio } from './diversity.js';
 import { STAGE, REJECTION_REASON, DEDUP_WORKLOAD, CEILING_REASON } from './constants.js';
 import { RISK_LEVELS } from '../state/RiskPolicy.js';
 import { traceAsync } from '../diagnostics/trace.js';
+import { isLlmProviderFailure } from '../providers/llm/router.js';
 
 /**
  * Records a decision_log entry with `stage` as a first-class field
@@ -286,6 +287,11 @@ export async function runDiscoveryPipeline({
       try {
         raw = await traceAsync('discovery.features', { candidate: candidate.id }, () => rawFeatures(candidate.observation));
       } catch (err) {
+        // A provider-layer failure (network outage, no usable provider, budget) says nothing about THIS
+        // candidate. Recording it as an ineligible candidate would hide an outage as content rejections and
+        // could end the run "complete, nothing selected". It aborts Discovery instead, exactly like a
+        // proposition-generation provider failure, and the entrypoint records the run FAILED and classified.
+        if (isLlmProviderFailure(err)) throw err;
         stats.featureRejected++;
         logDecision(storage, {
           runId, stage: STAGE.FEATURE_COMPUTATION, subjectId: candidate.id,

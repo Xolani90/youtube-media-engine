@@ -1,12 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   resolveVideoQcMode, VIDEO_QC_MODE, runVideoQcGate, runVideoQcSync, summarizeVideoQc,
-  writeVideoQcReport, writeFailedVideoQcReport, VIDEO_QC_REPORT_TYPE
+  writeVideoQcReport, writeFailedVideoQcReport, verifyVideoQcAnalysedBytes, VIDEO_QC_REPORT_TYPE
 } from '../../src/media/videoQcGate.js';
 
 const have = (c, a) => { const r = spawnSync(c, a, { stdio: 'ignore' }); return !r.error && r.status === 0; };
@@ -33,11 +34,32 @@ test('resolveVideoQcMode: enforce by default; only explicit off disables; garbag
   assert.equal(resolveVideoQcMode({ VIDEO_QC: 'enforce' }), VIDEO_QC_MODE.ENFORCE);
   assert.equal(resolveVideoQcMode({ VIDEO_QC: ' OFF ' }), VIDEO_QC_MODE.OFF);
   assert.equal(resolveVideoQcMode({ VIDEO_QC: '0' }), VIDEO_QC_MODE.OFF);
+  assert.equal(resolveVideoQcMode({ VIDEO_QC: 'false' }), VIDEO_QC_MODE.OFF);
+  assert.equal(resolveVideoQcMode({ VIDEO_QC: 'none' }), VIDEO_QC_MODE.OFF);
   assert.equal(resolveVideoQcMode({ VIDEO_QC: 'warn-only-maybe' }), VIDEO_QC_MODE.ENFORCE);
 });
 
-test('gate returns null (no QC run) when VIDEO_QC=off', () => {
-  assert.equal(runVideoQcGate('/nonexistent.mp4', 'long_form', { env: { VIDEO_QC: 'off' } }), null);
+test('verifyVideoQcAnalysedBytes fails closed on substituted, missing or unhashed bytes', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'vqc-recheck-'));
+  try {
+    const file = path.join(d, 'artifact.mp4');
+    fs.writeFileSync(file, 'analysed-bytes');
+    const hash = crypto.createHash('sha256').update('analysed-bytes').digest('hex');
+    assert.equal(verifyVideoQcAnalysedBytes(file, hash), true);
+
+    fs.writeFileSync(file, 'substituted-bytes');
+    assert.equal(verifyVideoQcAnalysedBytes(file, hash), false);
+
+    fs.rmSync(file, { force: true });
+    assert.equal(verifyVideoQcAnalysedBytes(file, hash), false);
+    assert.equal(verifyVideoQcAnalysedBytes(file, null), false);
+    assert.equal(verifyVideoQcAnalysedBytes(file, 'not-a-sha256'), false);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('gate returns explicit disabled result (no QC run) when VIDEO_QC=off', () => {
+  const g = runVideoQcGate('/nonexistent.mp4', 'long_form', { env: { VIDEO_QC: 'off' } });
+  assert.deepEqual(g, { disabled: true, blocked: false, analysedSha256: null, result: null });
 });
 
 test('clean landscape is not blocked for long_form and carries the analysed checksum', { skip: SKIP }, () => {

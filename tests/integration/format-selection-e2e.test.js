@@ -18,6 +18,13 @@ import { OUTCOME } from '../../src/media/constants.js';
 import { selectEligibleShortFormProductions, selectEligiblePublications } from '../../src/autonomous/workSelection.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 
+// WP0: finish, QC and motion are orthogonal to what this suite verifies (format selection, dimensions, duration,
+// checksums) and are covered by their own dedicated unit suites; disable them to keep the real-render tests
+// under the per-test timeout. The 60-180s real-render test keeps a 300s per-test timeout.
+process.env.FINISH_PROFILE = 'off';
+process.env.VIDEO_QC = 'off';
+process.env.KEN_BURNS_MOTION = 'off';
+
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `format-sel-${Date.now()}-${Math.random()}.db`);
   return { storage: new SqliteStorageDriver({ dbPath }), dbPath };
@@ -254,7 +261,7 @@ test('BOTH: neither publication provider type is excluded', async () => {
   }
 });
 
-test('missing decisive signal (no research project): UNDECIDED, reason + missing signal recorded, legacy behaviour preserved (short produced, no provider excluded)', async () => {
+test('missing decisive signal (no research project): UNDECIDED allows long-form publication but blocks new short-form work (ADR-0040)', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
   try {
@@ -266,8 +273,10 @@ test('missing decisive signal (no research project): UNDECIDED, reason + missing
       storage, contentBriefId: item.contentBriefId,
       produceShortForm: () => { called += 1; return { outcome: OUTCOME.RENDERED }; }
     });
-    assert.equal(out.outcome, OUTCOME.RENDERED);
-    assert.equal(called, 1);
+    assert.equal(out.outcome, OUTCOME.SHORT_FORM_NOT_SELECTED);
+    assert.equal(out.formatDecision, FORMAT_DECISION.UNDECIDED);
+    assert.equal(called, 0, 'no new short-form production on a guess');
+    assert.deepEqual(selectEligibleShortFormProductions(storage), [], 'sweep terminates: not re-selected for short-form');
 
     const row = getFormatDecision(storage, item.contentVersionId);
     assert.equal(row.decision, FORMAT_DECISION.UNDECIDED);
@@ -276,15 +285,97 @@ test('missing decisive signal (no research project): UNDECIDED, reason + missing
     assert.ok(snap.missing_signals.includes('evidence_depth'));
     assert.equal(snap.signals.verifiedClaims, null);
 
-    for (const p of ['youtube', 'youtube_shorts', 'tiktok']) {
+    // Long-form providers still see it (Gate 2 / D-C2 / rights are the gates); short-form providers do not.
+    for (const p of ['youtube', 'mock']) {
       assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, p)), [item.contentBriefId], p);
     }
+    for (const p of ['youtube_shorts', 'tiktok', 'facebook_reels']) {
+      assert.deepEqual(selectEligiblePublications(storage, p), [], p);
+    }
+
+    // An existing short-form attempt (AMBIGUOUS) stays selectable for reconciliation.
+    const mediaId = storage.get('SELECT id FROM media_artifacts WHERE content_version_id = ?', [item.contentVersionId]).id;
+    storage.run(
+      `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, request_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'youtube_shorts', 'AMBIGUOUS', '{}', ?, ?)`,
+      [uuid(), item.contentVersionId, mediaId, nowISO(), nowISO()]
+    );
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube_shorts')), [item.contentBriefId]);
+    assert.deepEqual(selectEligiblePublications(storage, 'tiktok'), [], 'a row for another provider is not an exemption');
   } finally {
     cleanup(storage, dbPath);
   }
 });
 
-test('neither format proven viable: UNDECIDED fallback keeps legacy behaviour (short stage runs, no short-form provider excluded)', async () => {
+test('UNDECIDED reconsideration: default is idempotent; reconsiderUndecided appends a superseding row only when signals now decide, and the latest row governs the selectors', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  try {
+    // Initially no research project: decisive evidence signal missing -> UNDECIDED.
+    const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: null });
+    seedCraftedLongFormArtifact(storage, item, { durationSeconds: 300, segmentSeconds: 150 });
+    assert.equal(runFormatSelection({ storage, contentBriefId: item.contentBriefId }).decision, FORMAT_DECISION.UNDECIDED);
+
+    // Default call stays idempotent even if signals were repaired meanwhile.
+    // Repair: attach a research project with deep evidence to the brief.
+    const rp = uuid();
+    storage.run(`INSERT INTO research_projects (id, opportunity_id, status, created_at) VALUES (?, ?, 'RESEARCH_COMPLETE', ?)`, [rp, item.opportunityId, nowISO()]);
+    storage.run('UPDATE content_briefs SET research_project_id = ? WHERE id = ?', [rp, item.contentBriefId]);
+    const srcIds = [];
+    for (let i = 0; i < 3; i++) {
+      const sid = uuid();
+      storage.run(`INSERT INTO sources (id, research_project_id, url, retrieved_at) VALUES (?, ?, ?, ?)`, [sid, rp, `https://example.test/r${i}`, nowISO()]);
+      srcIds.push(sid);
+    }
+    for (let i = 0; i < 6; i++) {
+      const cid = uuid();
+      storage.run(`INSERT INTO claims (id, research_project_id, claim, claim_type, evidence_status, created_at) VALUES (?, ?, ?, 'FACT', 'VERIFIED', ?)`, [cid, rp, `c${i}`, nowISO()]);
+      storage.run(`INSERT INTO claim_sources (id, claim_id, source_id, role, created_at) VALUES (?, ?, ?, 'primary', ?)`, [uuid(), cid, srcIds[i % 3], nowISO()]);
+    }
+    const again = runFormatSelection({ storage, contentBriefId: item.contentBriefId });
+    assert.equal(again.outcome, 'ALREADY_DECIDED');
+    assert.equal(again.decision, FORMAT_DECISION.UNDECIDED);
+    assert.equal(decisionRows(storage, item.contentVersionId).length, 1);
+
+    // While UNDECIDED: long-form provider selects, short-form provider does not.
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube')), [item.contentBriefId]);
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube_shorts'), []);
+
+    // Explicit reconsideration: signals now decide (deep material, first segment > short cap -> LONG_FORM_ONLY).
+    const re = runFormatSelection({ storage, contentBriefId: item.contentBriefId, reconsiderUndecided: true });
+    assert.equal(re.outcome, 'DECIDED');
+    assert.equal(re.decision, FORMAT_DECISION.LONG_FORM_ONLY);
+    assert.equal(getFormatDecision(storage, item.contentVersionId).decision, FORMAT_DECISION.LONG_FORM_ONLY);
+    assert.equal(decisionRows(storage, item.contentVersionId).length, 2, 'the UNDECIDED row stays as history');
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube')), [item.contentBriefId]);
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube_shorts'), []);
+
+    // A decided item is final even with the flag.
+    const final = runFormatSelection({ storage, contentBriefId: item.contentBriefId, reconsiderUndecided: true });
+    assert.equal(final.outcome, 'ALREADY_DECIDED');
+    assert.equal(decisionRows(storage, item.contentVersionId).length, 2);
+  } finally {
+    cleanup(storage, dbPath);
+  }
+});
+
+test('UNDECIDED reconsideration: a still-missing signal appends nothing', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  try {
+    const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: null });
+    seedCraftedLongFormArtifact(storage, item, { durationSeconds: 240 });
+    assert.equal(runFormatSelection({ storage, contentBriefId: item.contentBriefId }).decision, FORMAT_DECISION.UNDECIDED);
+    const r = runFormatSelection({ storage, contentBriefId: item.contentBriefId, reconsiderUndecided: true });
+    assert.equal(r.outcome, 'ALREADY_DECIDED');
+    assert.equal(r.decision, FORMAT_DECISION.UNDECIDED);
+    assert.equal(decisionRows(storage, item.contentVersionId).length, 1);
+  } finally {
+    cleanup(storage, dbPath);
+  }
+});
+
+test('neither format meets minimums: REVIEW_REQUIRED blocks short production and every new publication target', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
   try {
@@ -292,37 +383,146 @@ test('neither format proven viable: UNDECIDED fallback keeps legacy behaviour (s
     const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: 0, sources: 0 });
     seedCraftedLongFormArtifact(storage, item, { durationSeconds: 10 });
 
-    // Baseline: legacy provider selection for an item with NO FORMAT_* decision.
-    const legacy = {};
-    for (const p of ['youtube', 'youtube_shorts', 'tiktok', 'facebook_reels']) {
-      legacy[p] = selectedBriefIds(selectEligiblePublications(storage, p));
-    }
-
     let called = 0;
     const out = runFormatAwareShortForm({
       storage, contentBriefId: item.contentBriefId,
       produceShortForm: () => { called += 1; return { outcome: OUTCOME.RENDERED }; }
     });
-    assert.equal(out.outcome, OUTCOME.RENDERED);
-    assert.equal(called, 1, 'short-form production must still be attempted (legacy behaviour)');
+    assert.equal(out.outcome, OUTCOME.FORMAT_REVIEW_REQUIRED);
+    assert.equal(out.formatDecision, FORMAT_DECISION.REVIEW_REQUIRED);
+    assert.equal(called, 0, 'short-form production must not run when its segment is below minimum');
+    assert.deepEqual(selectEligibleShortFormProductions(storage), [], 'review-blocked item must not be reselected');
 
     const row = getFormatDecision(storage, item.contentVersionId);
-    assert.equal(row.decision, FORMAT_DECISION.UNDECIDED);
+    assert.equal(row.decision, FORMAT_DECISION.REVIEW_REQUIRED);
     const snap = JSON.parse(row.config_snapshot);
-    assert.equal(snap.rule, 'FALLBACK_NO_FORMAT_PROVEN');
+    assert.equal(snap.rule, 'NO_FORMAT_MEETS_MINIMUMS');
     assert.deepEqual(snap.viable, { long: false, short: false });
 
-    // Same provider selection as the no-decision baseline, and the item is not excluded for any provider.
-    for (const p of Object.keys(legacy)) {
-      assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, p)), legacy[p], p);
-    }
-    for (const p of ['youtube_shorts', 'tiktok', 'facebook_reels']) {
-      assert.ok(selectedBriefIds(selectEligiblePublications(storage, p)).includes(item.contentBriefId), p);
+    // No new provider may select the item while it awaits review.
+    for (const p of ['youtube', 'youtube_shorts', 'tiktok', 'facebook_reels']) {
+      assert.deepEqual(selectEligiblePublications(storage, p), [], p);
     }
 
-    // Idempotent: a second call records no second decision row.
-    runFormatAwareShortForm({ storage, contentBriefId: item.contentBriefId, produceShortForm: () => ({ outcome: OUTCOME.ALREADY_RENDERED }) });
+    // Existing attempts remain selectable for reconciliation, even while new
+    // provider attempts are blocked by REVIEW_REQUIRED.
+    const mediaId = storage.get('SELECT id FROM media_artifacts WHERE content_version_id = ?', [item.contentVersionId]).id;
+    storage.run(
+      `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, request_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'youtube', 'AMBIGUOUS', '{}', ?, ?)`,
+      [uuid(), item.contentVersionId, mediaId, nowISO(), nowISO()]
+    );
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube')), [item.contentBriefId]);
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube_shorts'), []);
+
+    // Idempotent: a second call does not run production or record another decision.
+    runFormatAwareShortForm({ storage, contentBriefId: item.contentBriefId, produceShortForm: () => { called += 1; return { outcome: OUTCOME.ALREADY_RENDERED }; } });
+    assert.equal(called, 0);
     assert.equal(storage.get(`SELECT COUNT(*) AS n FROM decision_log WHERE subject_id = ? AND decision LIKE 'FORMAT_%'`, [item.contentVersionId]).n, 1);
+  } finally {
+    cleanup(storage, dbPath);
+  }
+});
+
+test('REVIEW_REQUIRED never hides existing PENDING / AMBIGUOUS / retryable FAILED rows for that provider, but a VISIBILITY_MISMATCH failure stays excluded', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  try {
+    const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: 0, sources: 0 });
+    const mediaId = seedCraftedLongFormArtifact(storage, item, { durationSeconds: 10 });
+    assert.equal(runFormatSelection({ storage, contentBriefId: item.contentBriefId }).decision, FORMAT_DECISION.REVIEW_REQUIRED);
+
+    for (const p of ['youtube', 'youtube_shorts']) assert.deepEqual(selectEligiblePublications(storage, p), [], `${p}: no row yet`);
+
+    const insertRow = (provider, status, failureReason = null) =>
+      storage.run(
+        `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, failure_reason, request_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?)`,
+        [uuid(), item.contentVersionId, mediaId, provider, status, failureReason, nowISO(), nowISO()]
+      );
+    insertRow('youtube_shorts', 'PENDING');
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube_shorts')), [item.contentBriefId], 'PENDING');
+    storage.run("UPDATE publications SET status = 'FAILED', failure_reason = 'TRANSIENT_TEST' WHERE provider = 'youtube_shorts'");
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube_shorts')), [item.contentBriefId], 'retryable FAILED');
+    storage.run("UPDATE publications SET status = 'AMBIGUOUS', failure_reason = NULL WHERE provider = 'youtube_shorts'");
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube_shorts')), [item.contentBriefId], 'AMBIGUOUS');
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube'), [], 'other provider still blocked');
+  } finally {
+    cleanup(storage, dbPath);
+  }
+});
+
+function insertRawDecision(storage, contentVersionId, decision, createdAt) {
+  storage.run(
+    `INSERT INTO decision_log (id, run_id, subject_type, subject_id, decision, reason, provider, config_snapshot, confidence, risk_level, resulting_state, created_at, stage)
+     VALUES (?, NULL, 'content_version', ?, ?, 'raw test row', NULL, '{}', NULL, NULL, NULL, ?, 'MEDIA_PRODUCTION')`,
+    [uuid(), contentVersionId, decision, createdAt]
+  );
+}
+
+test('latest-decision consistency: getFormatDecision and both selectors agree on the newest row, including created_at ties broken by rowid', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  try {
+    const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: 6, sources: 3 });
+    seedCraftedLongFormArtifact(storage, item, { durationSeconds: 240 });
+    const T0 = '2026-11-01T00:00:00.000Z';
+    const T1 = '2026-11-02T00:00:00.000Z';
+    const providers = ['youtube', 'youtube_shorts'];
+    const view = () => ({
+      latest: getFormatDecision(storage, item.contentVersionId).decision,
+      shortProd: selectEligibleShortFormProductions(storage).length === 1,
+      pub: Object.fromEntries(providers.map((p) => [p, selectEligiblePublications(storage, p).length === 1]))
+    });
+
+    // Older UNDECIDED superseded by a newer LONG_FORM_ONLY.
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.UNDECIDED, T0);
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.LONG_FORM_ONLY, T1);
+    assert.deepEqual(view(), { latest: FORMAT_DECISION.LONG_FORM_ONLY, shortProd: false, pub: { youtube: true, youtube_shorts: false } });
+
+    // Newer BOTH supersedes both: everything eligible (not-yet-short-produced item).
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.BOTH, '2026-11-03T00:00:00.000Z');
+    assert.deepEqual(view(), { latest: FORMAT_DECISION.BOTH, shortProd: true, pub: { youtube: true, youtube_shorts: true } });
+
+    // Same created_at: the later-inserted row (higher rowid) wins in both code paths.
+    const T2 = '2026-11-04T00:00:00.000Z';
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.BOTH, T2);
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.REVIEW_REQUIRED, T2);
+    assert.deepEqual(view(), { latest: FORMAT_DECISION.REVIEW_REQUIRED, shortProd: false, pub: { youtube: false, youtube_shorts: false } });
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.UNDECIDED, T2);
+    assert.deepEqual(view(), { latest: FORMAT_DECISION.UNDECIDED, shortProd: false, pub: { youtube: true, youtube_shorts: false } });
+  } finally {
+    cleanup(storage, dbPath);
+  }
+});
+
+test('UNDECIDED keeps provider-specific quarantine and VISIBILITY_MISMATCH exclusions', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  try {
+    const item = seedItem(storage, { state: 'FINAL_COMPLIANCE', verifiedClaims: 6, sources: 3 });
+    const mediaId = seedCraftedLongFormArtifact(storage, item, { durationSeconds: 240 });
+    insertRawDecision(storage, item.contentVersionId, FORMAT_DECISION.UNDECIDED, '2026-11-01T00:00:00.000Z');
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'youtube')), [item.contentBriefId]);
+
+    // Quarantine is per provider: a youtube quarantine excludes youtube only (mock still selects).
+    storage.run(
+      `INSERT INTO stage_retry_state (id, subject_id, stage, provider, cycle_number, attempt_count, quarantined_at, created_at, updated_at)
+       VALUES (?, ?, 'PUBLICATION', 'youtube', 1, 3, ?, ?, ?)`,
+      [uuid(), item.contentVersionId, nowISO(), nowISO(), nowISO()]
+    );
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube'), []);
+    assert.deepEqual(selectedBriefIds(selectEligiblePublications(storage, 'mock')), [item.contentBriefId]);
+    storage.run("DELETE FROM stage_retry_state");
+
+    // VISIBILITY_MISMATCH stays excluded even though UNDECIDED allows long-form.
+    storage.run(
+      `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, failure_reason, request_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'youtube', 'FAILED', 'VISIBILITY_MISMATCH', '{}', ?, ?)`,
+      [uuid(), item.contentVersionId, mediaId, nowISO(), nowISO()]
+    );
+    assert.deepEqual(selectEligiblePublications(storage, 'youtube'), []);
+    assert.deepEqual(selectEligiblePublications(storage, 'mock'), []);
   } finally {
     cleanup(storage, dbPath);
   }
@@ -509,34 +709,33 @@ test('REAL render, SHORT_FORM_ONLY: ~25s narration + thin evidence -> real 1080x
   }
 });
 
-test('REAL render, neither format proven (narration < min, thin evidence): UNDECIDED fallback -> legacy short-form production is attempted, not skipped', async () => {
+test('REAL render, neither format meets minimums: REVIEW_REQUIRED blocks short-form production', async () => {
   const r = await realRender({ verifiedClaims: 0, sources: 0 }, 1);
   try {
     const out = runFormatAwareShortForm({
       storage: r.storage, contentBriefId: r.item.contentBriefId, artifactsDir: r.mediaDir, produceShortForm: runShortFormProduction
     });
     const row = getFormatDecision(r.storage, r.item.contentVersionId);
-    assert.equal(row.decision, FORMAT_DECISION.UNDECIDED);
-    assert.equal(JSON.parse(row.config_snapshot).rule, 'FALLBACK_NO_FORMAT_PROVEN');
-    // The selector must not have suppressed the legacy short-form stage; whatever it
-    // reports is its own, unchanged outcome.
-    assert.notEqual(out.outcome, OUTCOME.SHORT_FORM_NOT_SELECTED);
+    assert.equal(row.decision, FORMAT_DECISION.REVIEW_REQUIRED);
+    assert.equal(JSON.parse(row.config_snapshot).rule, 'NO_FORMAT_MEETS_MINIMUMS');
+    assert.equal(out.outcome, OUTCOME.FORMAT_REVIEW_REQUIRED);
+    assert.deepEqual(selectEligibleShortFormProductions(r.storage), []);
     assert.equal(r.storage.get('SELECT COUNT(*) AS n FROM media_artifacts').n, 1);
   } finally {
     cleanup(r.storage, r.dbPath, ...r.dirs);
   }
 });
 
-test('REAL render, BOTH: >60s narration + 6 verified claims over 3 sources -> long-form kept AND a real <=60s 1080x1920 short derived from it', async () => {
+test('REAL render, SHORT_FORM_ONLY: 60-180s narration + deep evidence -> long-form blocked and a real <=60s short derived', { timeout: 300000 }, async () => {
   const r = await realRender({ verifiedClaims: 6, sources: 3 }, 16);
   try {
     const narration = JSON.parse(r.longForm.mediaArtifact.render_spec_json).narration.duration_seconds;
-    assert.ok(narration > 60, `fixture narration must exceed the cap, got ${narration}s`);
+    assert.ok(narration > 60 && narration < 180, `fixture narration must exceed the short cap but remain below the long-form minimum, got ${narration}s`);
     const out = runFormatAwareShortForm({
       storage: r.storage, contentBriefId: r.item.contentBriefId, artifactsDir: r.mediaDir, produceShortForm: runShortFormProduction
     });
     assert.equal(out.outcome, 'RENDERED', JSON.stringify(out));
-    assert.equal(getFormatDecision(r.storage, r.item.contentVersionId).decision, FORMAT_DECISION.BOTH);
+    assert.equal(getFormatDecision(r.storage, r.item.contentVersionId).decision, FORMAT_DECISION.SHORT_FORM_ONLY);
     const short = out.mediaArtifact;
     assert.equal(short.media_artifact_id, r.longForm.mediaArtifact.id);
     assert.ok(short.duration_seconds > 0 && short.duration_seconds <= 60);

@@ -752,7 +752,7 @@ test('run 36654050130: the autonomous runner evaluates the invalid Script once, 
   assert.equal(calls.length, 1, 'never re-selected by a later invocation');
   assert.equal(second.sweeps, 1);
   assert.equal(second.stopReason, 'no_work');
-  assert.equal(storage.get('SELECT status FROM system_runs WHERE id = ?', [second.runId]).status, 'COMPLETED', 'no attempted-and-failed work remains');
+  assert.equal(storage.get('SELECT status FROM system_runs WHERE id = ?', [second.runId]).status, 'COMPLETED_NO_WORK', 'nothing was attempted, and no attempted-and-failed work remains');
 
   assert.equal(storage.all(`SELECT * FROM decision_log WHERE stage = 'FACT_CHECK' AND decision = 'STRUCTURAL_FAILURE' AND subject_id = ?`, [x.scriptId]).length, 1);
   assert.equal(storage.all('SELECT * FROM fact_checks').length, 0);

@@ -4,8 +4,16 @@
 # Governing ADRs:
 #   - ADR-0001: GitHub Actions selected as the scheduler driver architecture.
 #   - ADR-0024: single-run protection / overlap prevention (enforced by the
-#     entrypoint itself, not by this workflow; a REFUSED invocation exits 3
-#     and is treated as a non-failure below).
+#     entrypoint itself, not by this workflow; a REFUSED invocation exits 3,
+#     runs nothing, saves nothing, and fails this workflow). A green run is one
+#     of two independently verified things: a PRODUCTION run (completed, no
+#     mandatory failure, >= 1 item newly Gate 2 PASSed in this run whose
+#     artifact this engine rendered in this or an earlier finished run,
+#     independently re-verified in the database; its state is saved), or a
+#     valid NO_WORK / NO_PRODUCTION run (nothing mandatory was attempted, or only
+#     terminal verdicts; green but NOTHING is saved and the report says so).
+#     Partial (COMPLETED_WITH_FAILURES), FAILED and interrupted runs are red and
+#     never saved.
 #   - ADR-0035: authorizes this concrete scheduled trigger, in
 #     SIMULATION-only, non-autonomous-publish operation, at a cadence of
 #     four runs per day (~every 6 hours).
@@ -62,6 +70,9 @@ jobs:
     env:
       RUN_MODE: SIMULATION
       AUTONOMOUS_ENABLED: 'false'
+      # Post-render blocking video QC is pinned to ENFORCE for scheduled runs.
+      # Explicit off/0/false/none disables it; unknown values fail closed to ENFORCE.
+      VIDEO_QC: 'enforce'
       LLM_PROVIDER_PRIORITY: 'gemini-free'
       # TEMPORARY free-tier operating profile (see the cron comment above):
       # cap fresh Discovery evaluations (2 Gemini calls each) at 5 per run so a
@@ -150,6 +161,15 @@ jobs:
         run: |
           mkdir -p "$(dirname "$SQLITE_PATH")" "$MEDIA_ARTIFACTS_DIR" "$ASSET_DOWNLOAD_DIR"
 
+      - name: Prepare run-completion evidence path
+        # Unique per run id and attempt, outside the workspace and the cache.
+        # The entrypoint writes the run id here only after a normal,
+        # non-refused return; the completion gate reads it. Defined through
+        # GITHUB_ENV because the `runner` context is not available in the
+        # job-level env block.
+        run: |
+          echo "AME_RUN_RESULT_FILE=${RUNNER_TEMP}/ame-run-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json" >> "$GITHUB_ENV"
+
       - name: Restore run-state cache (SQLite + generated media)
         # SQLite state persistence between GitHub Actions runs.
         #
@@ -224,56 +244,53 @@ jobs:
 
       - name: Run autonomous entrypoint (SIMULATION)
         # Exit code 3 (REFUSED_EXIT_CODE, src/index.js) means another
-        # invocation already holds the ADR-0024 single-run guard. That is
-        # expected, safe behavior under this cadence — the guard correctly
-        # doing its job — not a workflow failure, so it is not treated as
-        # one. Any other non-zero exit is a genuine failure, but this step
-        # itself must not fail here: GitHub Actions' default shell runs
-        # with `set -e`, which would otherwise terminate the step on
-        # node's non-zero exit before `$?` could be read, and would skip
-        # the diagnostic step below entirely. `set +e` is used around the
-        # invocation to capture the exit code reliably; `set -e` is
-        # restored immediately after. The captured code is exposed as a
-        # step output and only re-emitted as the job's real failure by the
-        # "Report application exit status" step below, after the
-        # diagnostic step (and whatever SQLite checkpoint/persistence
-        # src/index.js already performed before exiting) has had a chance
-        # to run.
+        # invocation already holds the ADR-0024 single-run guard. Nothing ran,
+        # so nothing may be saved, and the workflow ends red (see "Report
+        # application exit status"). Any other non-zero exit is a failure too.
+        # This step itself does not fail on the application's exit code:
+        # GitHub Actions' default shell runs with `set -e`, which would
+        # terminate the step on node's non-zero exit before `$?` could be
+        # read. `set +e` is used around the invocation to capture the exit
+        # code reliably; `set -e` is restored immediately after. The captured
+        # code is a step output. It is NOT permission to persist: every
+        # persistence step below also requires positive evidence (exit code 0
+        # AND a verified COMPLETED run), and a killed step leaves `code` empty.
+        #
+        # Any result file from an earlier attempt is removed, and the UTC
+        # start time is recorded, immediately before the application starts.
         id: run_app
         run: |
+          rm -f -- "${AME_RUN_RESULT_FILE:?AME_RUN_RESULT_FILE must be set}"
+          started_at="$(date -u +%Y-%m-%dT%H:%M:%S.%N)"
+          started_at="${started_at:0:23}Z"
+          echo "started_at=$started_at" >> "$GITHUB_OUTPUT"
           set +e
           node src/index.js
           code=$?
           set -e
           echo "code=$code" >> "$GITHUB_OUTPUT"
           if [ "$code" -eq 3 ]; then
-            echo "Invocation refused: another run already holds the ADR-0024 single-run guard. Treating as expected, not a failure."
+            echo "::error::Invocation refused: another run already holds the ADR-0024 single-run guard. Nothing ran and nothing will be saved."
           elif [ "$code" -ne 0 ]; then
-            echo "::warning::node src/index.js exited with code $code; continuing to diagnostic/persistence steps before failing the workflow."
+            echo "::warning::node src/index.js exited with code $code; no run state will be saved."
           fi
 
-      - name: Research source-level diagnostic
-        run: node scripts/research-source-diagnostic.js
-
       - name: Checkpoint SQLite WAL before saving
-        # Persists SQLite state for the next run. This step and the save step
-        # after it run under always(), so they execute whether or not an
-        # earlier step failed. The entrypoint step never fails on the
-        # application's exit code (it only records it), so a non-zero
-        # application exit still reaches here and its database state is
-        # still saved; the job's real pass/fail decision remains the final
-        # step below.
+        # Runs only after the application exited 0 (positive evidence, not
+        # always()): a failed, refused, killed, timed-out or cancelled run
+        # never reaches this step or anything after it. A cancelled job fails
+        # success().
         #
         # The database runs in WAL mode (SqliteStorageDriver), so committed
         # data may still live only in data/media-engine.db-wal. Only the main
-        # file is cached, so the WAL is folded into it and truncated first.
-        # If the checkpoint cannot complete (busy != 0) or the node command
-        # fails for any reason, the failure is handled explicitly (not left
-        # to bash -e): the step writes saveable=false, exits 1, and never
-        # reaches the saveable=true line, so an incomplete file is never
-        # saved over a good cache entry.
+        # file is cached, so the WAL is folded into it and truncated first, and
+        # the completion gate then verifies the file that will actually be
+        # saved. If the checkpoint cannot complete (busy != 0) or the node
+        # command fails for any reason, the failure is handled explicitly (not
+        # left to bash -e): the step writes saveable=false, exits 1, and never
+        # reaches the saveable=true line.
         id: sqlite_checkpoint
-        if: always()
+        if: success() && steps.run_app.outputs.code == '0'
         run: |
           if [ ! -f "$SQLITE_PATH" ]; then
             echo "::warning::No SQLite database at SQLITE_PATH=$SQLITE_PATH; nothing to checkpoint or save."
@@ -302,17 +319,67 @@ jobs:
           echo "[sqlite-persistence] database ready to save: $SQLITE_PATH ($(wc -c < "$SQLITE_PATH") bytes)"
           echo "saveable=true" >> "$GITHUB_OUTPUT"
 
+      - name: Verify run completion before save
+        # The completion gate. Verifies that THIS invocation's system_runs row
+        # (named by the run-result file) is COMPLETED, SIMULATION, started
+        # after this workflow step began, with no RUNNING rows left. See
+        # scripts/verify-run-completion.js. The verifier opens the database
+        # read-only; a read-only open of a WAL database can create an empty
+        # -wal and a -shm sidecar, so the main-file hash is logged before and
+        # after and the save is refused if the hash changed or a non-empty
+        # -wal appeared. Only the main file is cached; sidecars are not.
+        id: run_completion
+        if: success() && steps.sqlite_checkpoint.outputs.saveable == 'true'
+        env:
+          RUN_STARTED_AT: ${{ steps.run_app.outputs.started_at }}
+        run: |
+          before=$(sha256sum "$SQLITE_PATH" | cut -d' ' -f1)
+          set +e
+          node scripts/verify-run-completion.js --db "$SQLITE_PATH" --result-file "$AME_RUN_RESULT_FILE" --not-before "$RUN_STARTED_AT"
+          code=$?
+          set -e
+          after=$(sha256sum "$SQLITE_PATH" | cut -d' ' -f1)
+          echo "[run-completion] main-file sha256 before=$before after=$after"
+          # Exit 4 (NO_WORK) and 5 (NO_PRODUCTION) are valid, verified runs
+          # that are not production runs: the step succeeds, records the kind,
+          # and complete stays false so no later step saves anything.
+          if [ "$code" -eq 4 ] || [ "$code" -eq 5 ]; then
+            if [ "$code" -eq 4 ]; then kind=no_work; else kind=no_production; fi
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "kind=$kind" >> "$GITHUB_OUTPUT"
+            echo "::notice::Run verified as $kind: not a production run; NOT saving the run-state cache."
+            exit 0
+          fi
+          if [ "$code" -ne 0 ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "kind=rejected" >> "$GITHUB_OUTPUT"
+            echo "::error::Run-completion verification failed (exit $code); NOT saving the run-state cache."
+            exit 1
+          fi
+          if [ "$before" != "$after" ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Database main file changed during verification; NOT saving the run-state cache."
+            exit 1
+          fi
+          if [ -s "$SQLITE_PATH-wal" ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Non-empty $SQLITE_PATH-wal present after verification; NOT saving the run-state cache."
+            exit 1
+          fi
+          echo "kind=production" >> "$GITHUB_OUTPUT"
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+
       - name: Verify persisted state integrity before save
-        # Runs only once the WAL checkpoint has completed (saveable=true). Fails
-        # -- and withholds the cache save -- only when persisted state and
-        # required filesystem state DISAGREE (e.g. a media_artifacts row whose
-        # file is missing or empty, or whose bytes no longer match the recorded
-        # checksum). A run that produced nothing is healthy and saves normally.
-        # Read-only: it never re-renders or fabricates a missing artifact.
-        # set +e / explicit exit so the outcome is recorded as a step output
-        # for the save step's condition while the step itself still fails red.
+        # Runs only after the completion gate passed. Fails -- and withholds
+        # the cache save -- only when persisted state and required filesystem
+        # state DISAGREE (e.g. a media_artifacts row whose file is missing or
+        # empty, or whose bytes no longer match the recorded checksum). A run
+        # that produced nothing is healthy and saves normally. Read-only: it
+        # never re-renders or fabricates a missing artifact. set +e / explicit
+        # exit so the outcome is recorded as a step output for the save step's
+        # condition while the step itself still fails red.
         id: state_integrity
-        if: always() && steps.sqlite_checkpoint.outputs.saveable == 'true'
+        if: success() && steps.run_completion.outputs.complete == 'true'
         run: |
           set +e
           node scripts/check-persisted-state-integrity.js
@@ -327,9 +394,12 @@ jobs:
           fi
 
       - name: Save run-state cache (SQLite + generated media)
-        # Saved only when ALL required state is ready: the WAL checkpoint
-        # completed AND the database and filesystem artifacts agree.
-        if: always() && steps.sqlite_checkpoint.outputs.saveable == 'true' && steps.state_integrity.outputs.consistent == 'true'
+        # Saved only on positive evidence from every gate: application exit 0,
+        # WAL checkpoint completed, run verified COMPLETED, and the database
+        # and filesystem artifacts agree. No always(): a failed or cancelled
+        # job never saves.
+        id: sqlite_cache_save
+        if: success() && steps.sqlite_checkpoint.outputs.saveable == 'true' && steps.run_completion.outputs.complete == 'true' && steps.state_integrity.outputs.consistent == 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -338,17 +408,75 @@ jobs:
             ${{ env.ASSET_DOWNLOAD_DIR }}
           key: media-engine-sqlite-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Verify run-state cache entry was persisted
+        # actions/cache/save reports most failures (reserve conflict, quota,
+        # upload error) as a warning and still succeeds, so the save step's
+        # outcome alone does not prove an entry exists. This looks up the exact
+        # key just saved (no restore-keys, nothing is downloaded or restored)
+        # and fails on a miss. The final report requires its exact cache-hit.
+        id: sqlite_cache_verify
+        if: success() && steps.sqlite_cache_save.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.SQLITE_PATH }}
+            ${{ env.MEDIA_ARTIFACTS_DIR }}
+            ${{ env.ASSET_DOWNLOAD_DIR }}
+          key: media-engine-sqlite-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+      - name: Research source-level diagnostic
+        # Runs after the save: it only reads, is independent of the persistence
+        # gates, and can never authorize a save. !cancelled() lets it run on a
+        # failed run, where it is most useful. Its failures are NOT hidden
+        # (never marked as allowed to fail): a failure here turns the job red but leaves
+        # an already-saved verified cache entry intact.
+        if: ${{ !cancelled() }}
+        run: node scripts/research-source-diagnostic.js
+
       - name: Report application exit status
-        # Runs even if a prior step above failed, so the real application
-        # exit code (captured before any diagnostic/persistence step ran)
-        # is always the thing that finally determines job success/failure.
-        # Exit code 3 (ADR-0024 refusal) and 0 are treated as success;
-        # every other non-zero code is re-emitted here, not swallowed.
+        # Reporting only: this is not permission to persist. It runs even if
+        # an earlier step failed or the job was cancelled, and the job is
+        # green only for a verified run: the application exited 0, the cache
+        # save step succeeded (which requires the completion gate) AND the
+        # follow-up lookup confirmed that exact entry exists (cache-hit true).
+        # Exit code 3 (ADR-0024 refusal), any other non-zero code, and an
+        # empty code (the step was killed, timed out or cancelled) all fail.
         if: always()
+        env:
+          SAVE_OUTCOME: ${{ steps.sqlite_cache_save.outcome }}
+          VERIFY_OUTCOME: ${{ steps.sqlite_cache_verify.outcome }}
+          VERIFY_CACHE_HIT: ${{ steps.sqlite_cache_verify.outputs.cache-hit }}
+          RUN_KIND: ${{ steps.run_completion.outputs.kind }}
         run: |
           code="${{ steps.run_app.outputs.code }}"
-          if [ -z "$code" ] || [ "$code" -eq 0 ] || [ "$code" -eq 3 ]; then
+          if [ -z "$code" ]; then
+            echo "::error::No application exit code was recorded (the entrypoint step was killed, timed out or cancelled). No run state was saved."
+            exit 1
+          fi
+          if [ "$code" -eq 3 ]; then
+            echo "::error::Autonomous entrypoint REFUSED (exit 3, ADR-0024 guard held). Nothing ran and nothing was saved; this is not a successful run."
+            exit 3
+          fi
+          if [ "$code" -ne 0 ]; then
+            echo "Failing workflow: node src/index.js exited with code $code"
+            exit "$code"
+          fi
+          if [ "$RUN_KIND" = "no_work" ] || [ "$RUN_KIND" = "no_production" ]; then
+            if [ "$SAVE_OUTCOME" = "success" ]; then
+              echo "::error::Run was verified as $RUN_KIND but a cache entry was saved; this is not a verified run."
+              exit 1
+            fi
+            echo "Verified autonomous run: $RUN_KIND. The run is valid but is not a production run; no run-state cache entry was saved."
             exit 0
           fi
-          echo "Failing workflow: node src/index.js exited with code $code"
-          exit "$code"
+          if [ "$SAVE_OUTCOME" != "success" ]; then
+            echo "::error::Application exited 0 but the verified cache save did not succeed (outcome: ${SAVE_OUTCOME:-none}); this is not a verified run."
+            exit 1
+          fi
+          if [ "$VERIFY_OUTCOME" != "success" ] || [ "$VERIFY_CACHE_HIT" != "true" ]; then
+            echo "::error::Cache save step reported success but the saved entry could not be confirmed (verify outcome: ${VERIFY_OUTCOME:-none}, exact cache-hit: ${VERIFY_CACHE_HIT:-none}); this is not a verified run."
+            exit 1
+          fi
+          echo "Verified autonomous run: PRODUCTION run completed, persisted state verified, saved and confirmed present in the cache."

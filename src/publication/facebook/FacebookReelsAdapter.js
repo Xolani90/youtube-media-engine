@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { PublicationProvider } from '../PublicationProvider.js';
-import { PUBLICATION_RESULT_STATUS } from '../constants.js';
+import { PUBLICATION_RESULT_STATUS, CREDENTIAL_SCOPE, D6_INELIGIBLE_CANDIDATE } from '../constants.js';
 
 // The only video_state values this adapter will ever send (Graph API
 // video_reels `video_state`). Anything else fails closed before any
@@ -114,7 +114,10 @@ export class FacebookReelsAdapter extends PublicationProvider {
         status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE,
         provider: this.id,
         errorClass: 'CREDENTIALS_UNAVAILABLE',
-        retryable: false
+        credentialScope: CREDENTIAL_SCOPE.LOCAL_CONFIG,
+        retryable: false,
+        d6: D6_INELIGIBLE_CANDIDATE,
+        raw: { missing: ['pageId', 'pageAccessToken'] }
       };
     }
 
@@ -123,7 +126,10 @@ export class FacebookReelsAdapter extends PublicationProvider {
         status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE,
         provider: this.id,
         errorClass: 'MEDIA_FILE_MISSING',
-        retryable: false
+        credentialScope: null,
+        retryable: false,
+        d6: D6_INELIGIBLE_CANDIDATE,
+        raw: { artifactPath: request.mediaFilePath }
       };
     }
 

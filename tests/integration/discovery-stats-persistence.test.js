@@ -180,7 +180,7 @@ test('zero-selected / no_work: discoveryStats are durably persisted (COMPLETED, 
   assert.equal(result.discovery.stats.discovered, 1);
   assert.equal(result.discovery.stats.selected, 0);
   assert.equal(result.runner.stopReason, 'no_work');
-  assert.equal(rows[0].status, 'COMPLETED');
+  assert.equal(rows[0].status, 'COMPLETED_NO_WORK');
   assert.equal(rows[0].stop_reason, 'no_work');
   const summary = parseSummary(rows[0]);
   assert.deepEqual(summary.discoveryStats, result.discovery.stats);
@@ -331,7 +331,7 @@ async function directRunnerRun({ withSummary, throwStage }) {
 test('regression: runner called WITHOUT ceilingSummary leaves ceiling_summary NULL on a completed run', async () => {
   const { error, rows } = await directRunnerRun({ withSummary: false, throwStage: false });
   assert.equal(error, undefined);
-  assert.equal(rows[0].status, 'COMPLETED');
+  assert.equal(rows[0].status, 'COMPLETED_NO_WORK');
   assert.equal(rows[0].ceiling_summary, null);
 });
 

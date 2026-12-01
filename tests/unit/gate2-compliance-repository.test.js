@@ -10,7 +10,7 @@ import { loadGate2Policy, Gate2PolicyLoadError, POLICY_LOAD_FAILURE_CODE } from 
 import { evaluateGate2, resolveGate2Context } from '../../src/compliance/evaluator.js';
 import { runFinalCompliance } from '../../src/compliance/pipeline.js';
 import { NON_AUTHORIZING, OUTCOME, RESULT, RULE, REQUIRED_RULE_IDS } from '../../src/compliance/constants.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { OUTCOME as PUBLICATION_OUTCOME } from '../../src/publication/constants.js';
 import { prepareGate2Evidence, runGate2 } from '../helpers/gate2.js';
 import {
@@ -148,7 +148,7 @@ describe('ADR-0032 Gate 2 compliance persistence and exact PASS binding (Batch 4
 
   test('the temporary policy copy is the real v1 pack and the loader reads it fresh (guards every policy test)', () => {
     assert.equal(config.gate2PolicyPath, policyFile);
-    assert.deepEqual(loadGate2Policy(), { version: V1, ruleIds: REQUIRED_RULE_IDS.slice().sort() });
+    assert.deepEqual(loadGate2Policy(), { policyId: JSON.parse(REAL_POLICY_TEXT).policy_id, version: V1, ruleIds: REQUIRED_RULE_IDS.slice().sort() });
     writePolicy({ version: V2 });
     assert.equal(loadGate2Policy().version, V2);
   });
@@ -254,7 +254,7 @@ describe('ADR-0032 Gate 2 compliance persistence and exact PASS binding (Batch 4
         const triggers = fx.storage
           .all(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'gate2_compliance_records' ORDER BY name`)
           .map((t) => t.name);
-        assert.deepEqual(triggers, ['gate2_compliance_records_no_delete', 'gate2_compliance_records_no_update']);
+        assert.deepEqual(triggers, ['gate2_compliance_records_evaluation_required', 'gate2_compliance_records_no_delete', 'gate2_compliance_records_no_update']);
       });
     });
 
@@ -677,11 +677,11 @@ describe('ADR-0032 Gate 2 compliance persistence and exact PASS binding (Batch 4
             (id, content_version_id, decision, policy_version, rule_ids_json, rule_results_json,
              bound_content_script_id, bound_script_id, bound_script_version, bound_production_script_id,
              bound_media_artifact_id, bound_artifact_checksum, bound_working_title, bound_viewer_promise,
-             bound_metadata_json, evidence_json, created_at)
+             bound_metadata_json, evidence_json, created_at, evaluation_json, evaluation_digest)
            SELECT ?, content_version_id, decision, policy_version, 'not-json', rule_results_json,
              bound_content_script_id, bound_script_id, bound_script_version, bound_production_script_id,
              bound_media_artifact_id, bound_artifact_checksum, bound_working_title, bound_viewer_promise,
-             bound_metadata_json, evidence_json, created_at
+             bound_metadata_json, evidence_json, created_at, evaluation_json, evaluation_digest
            FROM gate2_compliance_records WHERE id = ?`,
           [uuid(), pass.id]
         );
@@ -749,7 +749,14 @@ describe('ADR-0032 Gate 2 compliance persistence and exact PASS binding (Batch 4
         assert.equal(repoOf(fx).getNewest(fx.contentVersionId).id, all[1].id);
         assertNonAuthorizing(verify(fx), NON_AUTHORIZING.STATE_NOT_FINAL_COMPLIANCE, 'state_NEEDS_REVIEW');
 
-        // Even if state were (illegitimately) put back, the newest record alone still refuses.
+        // Migration 0035 (ADR-0032 A2): the database itself refuses to put the state back without a recorded recovery.
+        assert.throws(
+          () => fx.storage.run(`UPDATE content_versions SET state = 'FINAL_COMPLIANCE' WHERE id = ?`, [fx.contentVersionId]),
+          /recorded Gate 2 recovery/
+        );
+        // Defense in depth: even if that guard were bypassed (dropped here, in this throwaway fixture DB only),
+        // the newest record alone still refuses.
+        fx.storage.run('DROP TRIGGER content_versions_needs_review_exit_guard');
         fx.storage.run(`UPDATE content_versions SET state = 'FINAL_COMPLIANCE' WHERE id = ?`, [fx.contentVersionId]);
         assertNonAuthorizing(verify(fx), NON_AUTHORIZING.NEWEST_RECORD_NOT_PASS, 'newest_REVIEW');
       });

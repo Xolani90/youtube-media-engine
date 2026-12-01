@@ -23,6 +23,24 @@ test('mode: defaults to kokoro; auto/espeak-ng accepted; anything else rejected'
   assert.throws(() => resolveNarrationProviderMode({ NARRATION_PROVIDER: 'elevenlabs' }));
 });
 
+test('explicit invalid opts.mode fails closed before any engine runs', () => {
+  const out = tmp();
+  let kokoroCalled = false;
+  let espeakCalled = false;
+  try {
+    assert.throws(() => synthesizeNarration('Invalid explicit mode must not fall back.', out, {
+      mode: 'autoo',
+      engines: {
+        kokoro: () => { kokoroCalled = true; throw new Error('kokoro must not run'); },
+        'espeak-ng': () => { espeakCalled = true; }
+      }
+    }), /opts\.mode must be one of espeak-ng, auto, kokoro/);
+    assert.equal(kokoroCalled, false);
+    assert.equal(espeakCalled, false);
+    assert.equal(fs.existsSync(out), false);
+  } finally { fs.rmSync(out, { force: true }); }
+});
+
 // ---- fallback behaviour (REAL espeak-ng; only the Kokoro failure is injected) ----
 test('auto: Kokoro failure falls back to the real espeak-ng, reports provider + reason, artifact is valid', () => {
   const out = tmp();

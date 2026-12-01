@@ -144,10 +144,17 @@ function extractGeminiRetryDelayMs(providerBody) {
  */
 function isTransientNetworkError(err) {
   if (!err) return false;
-  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  // Our own request timeout (see geminiTimeoutReason). A bare AbortError is a cancellation, not a timeout:
+  // retrying a cancelled request would defeat the cancellation, so it is surfaced unchanged.
+  if (err.name === 'TimeoutError') return true;
   if (err instanceof TypeError) return true; // undici: "fetch failed"
   const code = err.code ?? err.cause?.code;
   return typeof code === 'string' && /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_)/.test(code);
+}
+
+/** The reason this adapter aborts a request with when GEMINI_REQUEST_TIMEOUT_MS elapses. */
+export function geminiTimeoutReason() {
+  return new DOMException(`Gemini request timed out after ${GEMINI_REQUEST_TIMEOUT_MS} ms`, 'TimeoutError');
 }
 
 /** Exponential backoff: 1s, 2s, 4s... for retry number `retryNumber` (1-based). */
@@ -391,7 +398,10 @@ export class GeminiProvider extends LLMProvider {
       let timer;
       try {
         const controller = new AbortController();
-        timer = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
+        // Abort WITH a named reason: fetch then rejects with exactly this TimeoutError (verified on Node
+        // v22.23.3), so our own timeout is distinguishable from a cancellation, which rejects with a bare
+        // AbortError ("This operation was aborted", code 20) -- the shape a reasonless abort() also produced.
+        timer = setTimeout(() => controller.abort(geminiTimeoutReason()), GEMINI_REQUEST_TIMEOUT_MS);
         const init = {
           method: 'POST',
           headers: {

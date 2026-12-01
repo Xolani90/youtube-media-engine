@@ -4,8 +4,9 @@ import { loadGate2Policy } from './policy.js';
 import { NON_AUTHORIZING, RESULT } from './constants.js';
 import {
   resolveGate2Context, hashMediaFile, collectAssetVerifications, collectProvenance, metadataRepresentation,
-  collectShortFormBinding
+  collectShortFormBinding, evaluateGate2
 } from './evaluator.js';
+import { canonicalJson, sha256Hex, normalizeRuleResults, checkPassRecordAgainstPolicy } from './evaluationRecord.js';
 
 /**
  * Independently verifies that a persisted Gate 2 PASS is currently
@@ -32,6 +33,14 @@ import {
  *  7 media artifact identity   8 actual file checksum (+ vs media row, + vs PASS binding)
  *  9 final metadata binding   10 policy version            11 exact rule-ID set
  * 12 evidence references
+ *
+ * ADR-0032 A3 adds checks 13-18 (verifyEvaluationRecord below): no
+ * disposition; evaluation record present, canonical and matching its digest;
+ * every row column consistent with the record; record valid under the ACTIVE
+ * policy (id, version, exact rule set, each rule once, all PASS); correct
+ * ordinal; and a fresh evaluateGate2() now reproduces the record exactly. The
+ * digest has no key and is not a signature; check 18 is what makes a forged
+ * or copied PASS useless.
  *
  * @param {object} storage
  * @param {string} contentVersionId
@@ -157,7 +166,99 @@ export function verifyGate2Pass(storage, contentVersionId) {
     return fail(NON_AUTHORIZING.EVIDENCE_REFERENCES_INVALID, 'references_differ_from_current', record);
   }
 
+  // 13-18 (ADR-0032 A3): do not trust the PASS row, its ledger row or its
+  // copied bindings. Re-establish it.
+  const independent = verifyEvaluationRecord(storage, { record, policy, contentVersionId });
+  if (!independent.ok) return fail(independent.reason, independent.detail, record);
+
   return { authorizing: true, record };
+}
+
+/**
+ * Checks 13-18. A forged or edited PASS can only get through by being exactly
+ * what an honest evaluation produces from current evidence right now (check
+ * 18) -- in which case it authorizes nothing a real Gate 2 run would not.
+ * The digest (check 14) is integrity only, not authenticity: it has no key.
+ */
+function verifyEvaluationRecord(storage, { record, policy, contentVersionId }) {
+  const no = (reason, detail) => ({ ok: false, reason, detail });
+
+  // 13. an explicitly rejected/blocked Gate 2 review never authorizes again
+  if (storage.get('SELECT 1 AS x FROM gate2_review_dispositions WHERE content_version_id = ?', [contentVersionId])) {
+    return no(NON_AUTHORIZING.REVIEW_DISPOSED);
+  }
+
+  // 14. the evaluation record is present, canonical and intact
+  if (typeof record.evaluation_json !== 'string' || typeof record.evaluation_digest !== 'string') {
+    return no(NON_AUTHORIZING.EVALUATION_RECORD_ABSENT);
+  }
+  let ev;
+  try {
+    ev = JSON.parse(record.evaluation_json);
+  } catch {
+    return no(NON_AUTHORIZING.EVALUATION_RECORD_INVALID, 'unparseable');
+  }
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev) || canonicalJson(ev) !== record.evaluation_json) {
+    return no(NON_AUTHORIZING.EVALUATION_RECORD_INVALID, 'not_canonical');
+  }
+  if (sha256Hex(record.evaluation_json) !== record.evaluation_digest) return no(NON_AUTHORIZING.EVALUATION_DIGEST_MISMATCH);
+
+  // 15. every column of the row says the same as the record
+  let rowRuleIds; let rowRuleResults; let rowEvidence;
+  try {
+    rowRuleIds = JSON.parse(record.rule_ids_json);
+    rowRuleResults = JSON.parse(record.rule_results_json);
+    rowEvidence = JSON.parse(record.evidence_json);
+  } catch {
+    return no(NON_AUTHORIZING.EVALUATION_RECORD_INCONSISTENT, 'unparseable_columns');
+  }
+  const b = ev.binding ?? {};
+  const columnsAgree = ev.content_version_id === record.content_version_id
+    && ev.decision === record.decision
+    && ev.policy_version === record.policy_version
+    && ev.evaluated_at === record.created_at
+    && canonicalJson(ev.rule_ids) === canonicalJson(rowRuleIds)
+    && canonicalJson(ev.rule_results) === canonicalJson(normalizeRuleResults(rowRuleResults))
+    && Array.isArray(rowRuleResults) && rowRuleResults.length === (ev.rule_results?.length ?? -1)
+    && canonicalJson(ev.evidence) === canonicalJson(rowEvidence)
+    && b.contentScriptId === record.bound_content_script_id && b.scriptId === record.bound_script_id
+    && b.scriptVersion === record.bound_script_version && b.productionScriptId === record.bound_production_script_id
+    && b.mediaArtifactId === record.bound_media_artifact_id && b.artifactChecksum === record.bound_artifact_checksum
+    && b.workingTitle === record.bound_working_title && b.viewerPromise === record.bound_viewer_promise
+    && b.metadataJson === record.bound_metadata_json;
+  if (!columnsAgree) return no(NON_AUTHORIZING.EVALUATION_RECORD_INCONSISTENT);
+
+  // 16. valid under the ACTIVE policy: id, version, exact rule set, every rule
+  // present once, none unknown, every result PASS
+  const structure = checkPassRecordAgainstPolicy(ev, policy);
+  if (!structure.ok) return no(NON_AUTHORIZING.EVALUATION_POLICY_INVALID, structure.detail);
+
+  // 17. ordinal matches the record's real position among this item's records
+  const { n } = storage.get('SELECT COUNT(*) AS n FROM gate2_compliance_records WHERE content_version_id = ? AND seq <= ?', [contentVersionId, record.seq]);
+  if (ev.evaluation_sequence !== n) return no(NON_AUTHORIZING.EVALUATION_SEQUENCE_MISMATCH, `recorded_${ev.evaluation_sequence}_actual_${n}`);
+
+  // 18. a fresh evaluation, now, under the active policy, reproduces it exactly
+  const fresh = evaluateGate2(storage, contentVersionId);
+  if (fresh.overall !== RESULT.PASS) return no(NON_AUTHORIZING.EVALUATION_NOT_REPRODUCED, `fresh_${fresh.overall}`);
+  if (canonicalJson(normalizeRuleResults(fresh.ruleResults)) !== canonicalJson(ev.rule_results)) {
+    return no(NON_AUTHORIZING.EVALUATION_NOT_REPRODUCED, 'rule_results_differ');
+  }
+  if (canonicalJson(fresh.binding) !== canonicalJson(ev.binding)) return no(NON_AUTHORIZING.EVALUATION_NOT_REPRODUCED, 'binding_differs');
+  // The short-form binding is excluded here on purpose: a long-form PASS stays
+  // independent of the short-form artifact (ADR-0032), and SHORT_FORM
+  // publication checks that binding against the actual file in
+  // verifyShortFormBinding(). The stored short_form is still digest-bound and
+  // column-consistent (checks 14-15), so it cannot be edited.
+  if (canonicalJson(longFormEvidence(fresh.evidence)) !== canonicalJson(longFormEvidence(ev.evidence))) {
+    return no(NON_AUTHORIZING.EVALUATION_NOT_REPRODUCED, 'evidence_differs');
+  }
+
+  return { ok: true };
+}
+
+function longFormEvidence(evidence) {
+  const { short_form: _shortForm, ...rest } = evidence ?? {};
+  return rest;
 }
 
 function parseBoundShortForm(record) {

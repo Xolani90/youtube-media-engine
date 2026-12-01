@@ -24,6 +24,13 @@ import { RESEARCH_PROJECT_STATUS } from '../research/constants.js';
 import { FACT_CHECK_STATUS } from '../fact-check/constants.js';
 import { CHECK_RESULT as QUALITY_GATE_CHECK_RESULT } from '../quality-gate/constants.js';
 import { traceAsync, traceEvent, traceEnabled } from '../diagnostics/trace.js';
+import { RunOutcomeAccumulator, CALL_CLASS, TIER } from './runOutcome.js';
+import { createInvocationFailureTracker } from '../state/FailureClassification.js';
+import {
+  D6_CANONICAL_STAGE_PUBLICATION,
+  APPROVED_D6_REPETITION_KIND_SET,
+  isD6ExcludedLocalFailure
+} from '../publication/constants.js';
 import {
   selectEligibleResearch,
   selectEligibleBriefs,
@@ -106,6 +113,13 @@ function buildStages(deps, startedMode) {
       // ADR-0039: only a genuine transient failure records a RESEARCH attempt
       // (the result then carries `attempt`), and that item is not retried again
       // in this invocation. Infrastructure/unclassified failures record none.
+      // INSUFFICIENT_EVIDENCE is a completed evaluation with a terminal "no".
+      classify: (result) =>
+        result?.alreadyTerminal !== true && result?.project?.status === RESEARCH_PROJECT_STATUS.RESEARCH_COMPLETE
+          ? CALL_CLASS.SUCCESS
+          : result?.alreadyTerminal !== true && result?.project?.status === RESEARCH_PROJECT_STATUS.INSUFFICIENT_EVIDENCE
+            ? CALL_CLASS.VERDICT
+            : CALL_CLASS.FAILURE,
       consumedRetryAttempt: recordedFailedAttempt,
       // A Research item's identity is its opportunity: a fresh item has no
       // project yet, and the same item must keep one key once it has one.
@@ -128,6 +142,8 @@ function buildStages(deps, startedMode) {
       name: 'brief',
       select: selectEligibleBriefs,
       isSuccess: (result) => result?.rejected === false,
+      classify: (result) =>
+        result?.rejected === false ? CALL_CLASS.SUCCESS : result?.rejected === true ? CALL_CLASS.VERDICT : CALL_CLASS.FAILURE,
       consumedRetryAttempt: recordedFailedAttempt,
       run: (item, runId) =>
         (fn.brief ?? createBrief)({
@@ -142,6 +158,8 @@ function buildStages(deps, startedMode) {
       name: 'script',
       select: selectEligibleScripts,
       isSuccess: (result) => result?.rejected === false,
+      classify: (result) =>
+        result?.rejected === false ? CALL_CLASS.SUCCESS : result?.rejected === true ? CALL_CLASS.VERDICT : CALL_CLASS.FAILURE,
       consumedRetryAttempt: recordedFailedAttempt,
       run: (item, runId) =>
         (fn.script ?? createScript)({
@@ -159,6 +177,11 @@ function buildStages(deps, startedMode) {
         result?.outcome === FACT_CHECK_STATUS.PASS ||
         result?.outcome === FACT_CHECK_STATUS.REVIEW ||
         result?.outcome === 'EXISTING_RESULT_RETURNED',
+      // A fact-check REVIEW is a completed evaluation that holds the item.
+      classify: (result) =>
+        result?.outcome === FACT_CHECK_STATUS.PASS || result?.outcome === 'EXISTING_RESULT_RETURNED'
+          ? CALL_CLASS.SUCCESS
+          : result?.outcome === FACT_CHECK_STATUS.REVIEW ? CALL_CLASS.VERDICT : CALL_CLASS.FAILURE,
       consumedRetryAttempt: recordedFailedAttempt,
       run: (item, runId) =>
         (fn['fact-check'] ?? runFactCheck)({ storage: deps.storage, contentBriefId: item.contentBriefId, runId })
@@ -177,6 +200,16 @@ function buildStages(deps, startedMode) {
       select: selectEligibleQualityGates,
       isSuccess: (result) =>
         result?.aggregate === QUALITY_GATE_CHECK_RESULT.PASS && result?.transitioned === true,
+      // A transitioned REVIEW/BLOCK aggregate is a quality rejection: a
+      // completed evaluation, never an approval and never an execution failure.
+      classify: (result) =>
+        result?.transitioned !== true
+          ? CALL_CLASS.FAILURE
+          : result?.aggregate === QUALITY_GATE_CHECK_RESULT.PASS
+            ? CALL_CLASS.SUCCESS
+            : result?.aggregate === QUALITY_GATE_CHECK_RESULT.REVIEW || result?.aggregate === QUALITY_GATE_CHECK_RESULT.BLOCK
+              ? CALL_CLASS.VERDICT
+              : CALL_CLASS.FAILURE,
       consumedRetryAttempt: recordedFailedAttempt,
       run: (item, runId) =>
         (fn['quality-gate'] ?? runQualityGate)({ storage: deps.storage, contentBriefId: item.contentBriefId, runId })
@@ -216,7 +249,9 @@ function buildStages(deps, startedMode) {
     {
       name: 'rights-verification',
       select: selectEligibleRightsVerification,
-      isSuccess: (result) => result?.outcome === RIGHTS_VERIFICATION_OUTCOME.PROCESSED,
+      isSuccess: (result) =>
+        result?.outcome === RIGHTS_VERIFICATION_OUTCOME.PROCESSED ||
+        result?.outcome === RIGHTS_VERIFICATION_OUTCOME.ALREADY_VERIFIED,
       run: (item, runId) =>
         (fn['rights-verification'] ?? runRightsVerification)({
           storage: deps.storage,
@@ -240,6 +275,8 @@ function buildStages(deps, startedMode) {
     },
     {
       name: 'short-form-production',
+      // Optional derivative work: never decides the mandatory production result.
+      tier: TIER.OPTIONAL,
       // Derives the SHORT_FORM artifact that youtube_shorts / tiktok /
       // facebook_reels publication requires (resolveMediaForPublication,
       // target SHORT_FORM). Calls the existing, unmodified
@@ -247,15 +284,22 @@ function buildStages(deps, startedMode) {
       //
       // Autonomous format selection (src/media/formatSelection.js) runs first,
       // inside this stage: it records one FORMAT_* decision_log row per
-      // content_version (LONG_FORM_ONLY / SHORT_FORM_ONLY / BOTH / UNDECIDED)
+      // content_version (LONG_FORM_ONLY / SHORT_FORM_ONLY / BOTH / REVIEW_REQUIRED / UNDECIDED)
       // and the derivative is produced only when the decision includes it.
-      // SHORT_FORM_NOT_SELECTED is a normal completion (selector then skips
-      // the item), so the sweep terminates exactly as before.
+      // SHORT_FORM_NOT_SELECTED and FORMAT_REVIEW_REQUIRED are normal
+      // completed outcomes (the selector then skips the item), not render failures.
       select: selectEligibleShortFormProductions,
       isSuccess: (result) =>
         result?.outcome === MEDIA_OUTCOME.RENDERED ||
         result?.outcome === MEDIA_OUTCOME.ALREADY_RENDERED ||
-        result?.outcome === MEDIA_OUTCOME.SHORT_FORM_NOT_SELECTED,
+        result?.outcome === MEDIA_OUTCOME.SHORT_FORM_NOT_SELECTED ||
+        result?.outcome === MEDIA_OUTCOME.FORMAT_REVIEW_REQUIRED,
+      classify: (result) =>
+        result?.outcome === MEDIA_OUTCOME.RENDERED ||
+        result?.outcome === MEDIA_OUTCOME.ALREADY_RENDERED ||
+        result?.outcome === MEDIA_OUTCOME.SHORT_FORM_NOT_SELECTED
+          ? CALL_CLASS.SUCCESS
+          : result?.outcome === MEDIA_OUTCOME.FORMAT_REVIEW_REQUIRED ? CALL_CLASS.VERDICT : CALL_CLASS.FAILURE,
       // Run-local pacing only (in-memory, this invocation): a failed render or
       // validation is not repeated on every sweep. Records no durable attempt.
       consumedRetryAttempt: (result) =>
@@ -292,6 +336,17 @@ function buildStages(deps, startedMode) {
         result?.outcome === FINAL_COMPLIANCE_OUTCOME.REVIEW ||
         result?.outcome === FINAL_COMPLIANCE_OUTCOME.BLOCK ||
         result?.outcome === FINAL_COMPLIANCE_OUTCOME.ALREADY_VALID,
+      // PASS and ALREADY_VALID are both non-failing completions, but only a
+      // NEW PASS is production clearance: RunOutcomeAccumulator counts
+      // ALREADY_VALID separately (clearance.alreadyValid) and records item-level
+      // linkage for PASS only. REVIEW and BLOCK are completed evaluations
+      // (terminal verdicts), counted separately.
+      classify: (result) =>
+        result?.outcome === FINAL_COMPLIANCE_OUTCOME.PASS || result?.outcome === FINAL_COMPLIANCE_OUTCOME.ALREADY_VALID
+          ? CALL_CLASS.SUCCESS
+          : result?.outcome === FINAL_COMPLIANCE_OUTCOME.REVIEW || result?.outcome === FINAL_COMPLIANCE_OUTCOME.BLOCK
+            ? CALL_CLASS.VERDICT
+            : CALL_CLASS.FAILURE,
       run: (item, runId) =>
         (fn['final-compliance'] ?? runFinalCompliance)({
           storage: deps.storage,
@@ -380,9 +435,16 @@ function buildStages(deps, startedMode) {
 
       return publicationProviders.map((provider) => ({
         name: singleProvider ? 'publication' : `publication:${provider}`,
+        // Optional work: publication disabled by D-C2 authorization is a
+        // policy skip, never a mandatory failure and never "published".
+        tier: TIER.OPTIONAL,
         select: (storage) => selectEligiblePublications(storage, provider),
         isSuccess: (result) =>
           result?.outcome === PUBLICATION_OUTCOME.PUBLISHED || result?.outcome === PUBLICATION_OUTCOME.ALREADY_PUBLISHED,
+        classify: (result) =>
+          result?.outcome === PUBLICATION_OUTCOME.PUBLISHED || result?.outcome === PUBLICATION_OUTCOME.ALREADY_PUBLISHED
+            ? CALL_CLASS.SUCCESS
+            : result?.outcome === PUBLICATION_OUTCOME.AUTHORIZATION_DENIED ? CALL_CLASS.SKIPPED_BY_POLICY : CALL_CLASS.FAILURE,
         // ADR-0023: a Publication attempt is one confirmed provider
         // EXPLICIT_FAILURE persisted as FAILED, surfaced by
         // runPublication() as OUTCOME.PROVIDER_FAILURE. AMBIGUOUS,
@@ -407,6 +469,91 @@ function buildStages(deps, startedMode) {
       }));
     })()
   ];
+}
+
+/**
+ * Classifies one stage.run() result that returned normally. A stage without
+ * an explicit `classify` falls back to its existing success contract
+ * (isSuccess), everything else being a failure; no stage ever gets a
+ * SUCCESS the stage itself did not define.
+ */
+function classifyCall(stage, result) {
+  if (typeof stage.classify === 'function') return stage.classify(result);
+  return stage.isSuccess(result) ? CALL_CLASS.SUCCESS : CALL_CLASS.FAILURE;
+}
+
+function isValidD6KindString(kind) {
+  return typeof kind === 'string' && kind.length > 0 && kind.length <= 128 && kind === kind.trim() && !/[\u0000-\u001f\u007f]/.test(kind);
+}
+
+function normalizeD6ApprovedKinds(input) {
+  // Test-only/internal seam. Production default remains the empty allowlist.
+  // Not exposed via env/CLI/config; callers must pass an explicit in-process dep.
+  // This seam must not bypass the tracker, force fatality, or inject fatal evidence.
+  // Production misuse risk: a production caller could pass kinds and weaken fail-closed
+  // behavior; keep this internal to controlled tests/callers.
+  if (input == null) return new Set(APPROVED_D6_REPETITION_KIND_SET);
+  const values = input instanceof Set ? [...input] : Array.isArray(input) ? input : null;
+  if (!values) return new Set(APPROVED_D6_REPETITION_KIND_SET);
+  const out = new Set();
+  for (const kind of values) {
+    // Accept only valid kind-shaped strings in the explicit test seam.
+    if (isValidD6KindString(kind)) out.add(kind);
+  }
+  return out;
+}
+
+function isPrimaryPublicationStage(stageName) {
+  return stageName === 'publication' || (typeof stageName === 'string' && stageName.startsWith('publication:'));
+}
+
+function evaluateD6PublicationFailure({ stage, result, d6Tracker, runId, approvedKinds }) {
+  if (!isPrimaryPublicationStage(stage?.name)) return null;
+  if (!result || typeof result !== 'object') return null;
+  // Positive eligibility gate (fail closed). Only primary publication explicit failures.
+  if (result.outcome !== PUBLICATION_OUTCOME.PROVIDER_FAILURE) return null;
+  if (result.status && result.status !== 'EXPLICIT_FAILURE') return null;
+  if (result.outcome === PUBLICATION_OUTCOME.AMBIGUOUS || result.ambiguous === true) return null;
+  if (result.thumbnail === true || result.thumbnailOnly === true) return null;
+  const d6 = result.d6;
+  if (!d6 || d6.eligible !== true) return null;
+  const kind = typeof d6.failureKind === 'string' ? d6.failureKind : null;
+  if (!kind || !approvedKinds?.has(kind)) return null;
+  const provider = typeof result.provider === 'string' && result.provider ? result.provider : null;
+  const itemId = typeof result.contentVersionId === 'string' && result.contentVersionId ? result.contentVersionId : null;
+  if (!provider || !itemId) return null;
+  // R-004 defensive exclusion: local configuration and missing-media failures
+  // must never enter D6 repetition counting, even if an upstream candidate
+  // incorrectly arrives with d6.eligible === true. Exclusion is based only on
+  // structured machine-readable fields: result.errorClass === 'MEDIA_FILE_MISSING'
+  // or result.credentialScope === 'LOCAL_CONFIG'. A provider-side auth failure
+  // is NOT excluded merely because result.errorClass === 'CREDENTIALS_UNAVAILABLE';
+  // unknown/absent scope is not inferred. All positive eligibility gates above
+  // and the approved-kind check still apply before tracker registration.
+  if (isD6ExcludedLocalFailure(result)) return null;
+
+  const trackerRecord = d6Tracker.classify({
+    provider,
+    stage: D6_CANONICAL_STAGE_PUBLICATION,
+    itemId,
+    outcome: typeof result.outcome === 'string' ? result.outcome : null,
+    kind
+  });
+
+  if (trackerRecord.classification === 'PROVIDER_WIDE' && trackerRecord.classifiedBy === 'INVOCATION_REPETITION') {
+    return {
+      fatal: {
+        trackerRecord,
+        runId,
+        provider,
+        canonicalStage: D6_CANONICAL_STAGE_PUBLICATION,
+        runnerStage: stage.name,
+        failureKind: kind,
+        triggerItemId: itemId
+      }
+    };
+  }
+  return { trackerRecord };
 }
 
 function eligibilitySignature(sweepEligible) {
@@ -499,16 +646,41 @@ export async function runAutonomousOperation(deps) {
   // returned normally in THIS invocation, and how many of those met the
   // stage's own success contract. Retry-paced skips, selector absence and
   // swallowed onStageError throws never reach the increment.
-  let attemptedCount = 0;
-  let successCount = 0;
+  // Completion integrity: every call is classified (SUCCESS / VERDICT /
+  // SKIPPED_BY_POLICY / FAILURE), aggregated and persisted as ONE evidence
+  // row with the run release (see runOutcome.js). The run status is derived
+  // from those counts, never from stopReason or from "anything succeeded".
+  const outcome = new RunOutcomeAccumulator();
+  // R-004 D6: invocation-local tracker/fatal state only. No cross-invocation state.
+  const d6Tracker = createInvocationFailureTracker({ runId });
+  let d6InvocationFatal = null;
+  // Test-only/internal seam (spec 14.2): narrows production-empty allowlist for
+  // mechanism tests only. Not exposed via env/CLI/config. Must not bypass tracker,
+  // must not force fatality directly, must not inject trusted fatal evidence.
+  const d6ApprovedKinds = normalizeD6ApprovedKinds(deps?.failureClassification?.approvedKinds);
+  let mandatoryThrew = false;
+  const release = (status, stopReasonValue) => {
+    const evidence = outcome.summarize({ mode: startedMode, stopReason: stopReasonValue, sweeps, status });
+    if (typeof recorder.finishWithEvidence === 'function') {
+      recorder.finishWithEvidence(runId, evidence, { stopReason: stopReasonValue, ...ceilingSummaryOption });
+    } else {
+      // Injected recorder without evidence support (tests only).
+      recorder.finish(runId, { status: evidence.status, stopReason: stopReasonValue, ...ceilingSummaryOption });
+    }
+  };
 
   try {
     let previousSignature = null;
 
     for (;;) {
+      if (d6InvocationFatal) {
+        stopReason = 'd6_provider_wide_publication_failure';
+        break;
+      }
       sweeps += 1;
       const sweepEligible = stages.map((stage) => ({ stage, items: stage.select(storage) }));
       const totalEligible = sweepEligible.reduce((sum, s) => sum + s.items.length, 0);
+      outcome.noteInitialEligibility(sweepEligible);
       if (traceEnabled()) {
         traceEvent('runner.sweep', {
           sweep: sweeps,
@@ -529,7 +701,9 @@ export async function runAutonomousOperation(deps) {
       }
 
       for (const { stage, items } of sweepEligible) {
+        if (d6InvocationFatal) break;
         for (const item of items) {
+          if (d6InvocationFatal) break;
           // Skip only at execution time; the eligible lists and the
           // signature above are intentionally NOT filtered by this set, so
           // no_work / no_progress semantics are unchanged.
@@ -543,11 +717,35 @@ export async function runAutonomousOperation(deps) {
               (r) => ({ outcome: typeof r?.outcome === 'string' ? r.outcome : undefined })
             );
             processed.set(stage.name, processed.get(stage.name) + 1);
-            attemptedCount += 1;
-            if (stage.isSuccess(result)) successCount += 1;
+            outcome.record(stage, classifyCall(stage, result), result?.outcome, result);
             if (stage.consumedRetryAttempt?.(result)) retryConsumed.add(retryKey);
+            const d6 = evaluateD6PublicationFailure({ stage, result, d6Tracker, runId, approvedKinds: d6ApprovedKinds });
+            if (d6?.fatal) {
+              d6InvocationFatal = d6.fatal;
+              outcome.markInvocationFatal(d6.fatal);
+              stopReason = 'd6_provider_wide_publication_failure';
+              recorder.logDecision(runId, {
+                subjectType: 'system_run',
+                subjectId: runId,
+                decision: 'D6_PROVIDER_WIDE_PUBLICATION_FAILURE',
+                reason: JSON.stringify({
+                  provider: d6.fatal.provider,
+                  canonicalStage: d6.fatal.canonicalStage,
+                  runnerStage: d6.fatal.runnerStage,
+                  failureKind: d6.fatal.failureKind,
+                  triggerItemId: d6.fatal.triggerItemId,
+                  distinctItemIds: d6.fatal.distinctItemIds
+                })
+              });
+              break;
+            }
           } catch (err) {
             if (onStageError) {
+              // A swallowed throw is still an execution failure: it is counted,
+              // and a mandatory one fails the whole run (never hidden by
+              // another item's success).
+              outcome.record(stage, CALL_CLASS.FAILURE, 'THROWN');
+              if (stage.tier !== TIER.OPTIONAL) mandatoryThrew = true;
               onStageError(stage.name, item, err);
             } else {
               throw err;
@@ -556,24 +754,48 @@ export async function runAutonomousOperation(deps) {
         }
       }
 
+      if (d6InvocationFatal) break;
       previousSignature = signature;
     }
 
-    // ADR-0028: status comes from the invocation counters, never from
-    // stopReason. Only "work was attempted and none of it succeeded" fails.
-    const status = attemptedCount > 0 && successCount === 0 ? 'FAILED' : 'COMPLETED';
-    // ADR-0038: deps.ceilingSummary, when the caller supplied one (see
-    // src/index.js), is forwarded to finish() so it is persisted on this
-    // run's system_runs row. Not touching the key when the caller never
-    // supplied one keeps every other/test caller of runAutonomousOperation
-    // byte-for-byte unaffected (SystemRunRecorder.finish only writes the
-    // column when the option key is explicitly present).
-    recorder.finish(runId, { status, stopReason, ...ceilingSummaryOption });
+    // Status is derived from the classified mandatory counts (decideRunStatus):
+    // no mandatory attempt -> COMPLETED_NO_WORK; a mandatory failure ->
+    // COMPLETED_WITH_FAILURES (or FAILED when nothing else advanced); verdicts
+    // are never failures and never approvals. A swallowed mandatory throw
+    // forces FAILED. Optional outcomes never decide the mandatory result.
+    // ADR-0038: deps.ceilingSummary, when the caller supplied one, is
+    // persisted with the release exactly as before.
+    release(d6InvocationFatal || mandatoryThrew ? 'FAILED' : null, stopReason);
   } catch (err) {
     // The same option is forwarded on the failure release so a run that fails
     // after the caller computed its ceilingSummary (e.g. Discovery funnel
     // stats) still persists it. Status and stop_reason are unchanged.
-    recorder.finish(runId, { status: 'FAILED', stopReason: err.message, ...ceilingSummaryOption });
+    // The evidence gathered so far is persisted with the FAILED release. If the
+    // evidence-backed release fails, do NOT fall back to plain finish(): that
+    // would release a terminal run without its required RUN_COMPLETION_EVIDENCE
+    // row. Fail closed instead and leave the RUNNING row for Owner reclamation.
+    // Recorders without finishWithEvidence (tests only) use plain finish in
+    // release(); a plain-finish fallback is only acceptable on that path.
+    try {
+      release('FAILED', err.message);
+    } catch (releaseErr) {
+      if (typeof recorder.finishWithEvidence !== 'function') {
+        try {
+          recorder.finish(runId, { status: 'FAILED', stopReason: err.message, ...ceilingSummaryOption });
+        } catch (fallbackErr) {
+          try { console.error('[runner] plain finish fallback failed:', fallbackErr); } catch { /* ignore */ }
+        }
+      } else {
+        try { console.error('[runner] evidence-backed release failed; leaving run unreleased:', releaseErr); } catch { /* ignore */ }
+        try {
+          if (err !== null && typeof err === 'object' && Object.isExtensible(err)) {
+            err.releaseFailure = releaseErr;
+          }
+        } catch {
+          // preserve original error
+        }
+      }
+    }
     throw err;
   }
 

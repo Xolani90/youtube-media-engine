@@ -1,5 +1,5 @@
 /**
- * Autonomous delivery-format selection: LONG_FORM_ONLY | SHORT_FORM_ONLY | BOTH.
+ * Autonomous delivery-format selection: LONG_FORM_ONLY | SHORT_FORM_ONLY | BOTH | REVIEW_REQUIRED.
  *
  * Decides, per content_version, which delivery formats are worth publishing,
  * using ONLY signals that already exist in the repository's own tables:
@@ -16,8 +16,9 @@
  *
  * No LLM, no network, no invented analytics. Missing signals are listed
  * explicitly and, when a DECISIVE signal is missing, the result is
- * FORMAT_UNDECIDED: the item keeps today's (pre-selector) behaviour instead
- * of being steered by a guess.
+ * FORMAT_UNDECIDED: no new short-form derivative is authorized until the
+ * missing signal is repaired and the system never steers by a guess, but an
+ * otherwise-compliant long-form publication is not blocked (ADR-0040).
  *
  * This module never renders, never publishes, never transitions
  * content_versions.state. The decision is persisted as ONE decision_log row
@@ -25,14 +26,18 @@
  */
 import crypto from 'node:crypto';
 import { selectShortFormSegment } from './shortFormSelection.js';
-import { MEDIA_STAGE, SHORT_FORM_RENDER_DEFAULTS } from './constants.js';
+import { MEDIA_STAGE, OUTCOME, SHORT_FORM_RENDER_DEFAULTS } from './constants.js';
 import { publicationTargetForProvider } from '../publication/constants.js';
 
 export const FORMAT_DECISION = Object.freeze({
   LONG_FORM_ONLY: 'FORMAT_LONG_FORM_ONLY',
   SHORT_FORM_ONLY: 'FORMAT_SHORT_FORM_ONLY',
   BOTH: 'FORMAT_BOTH',
-  // A decisive signal is missing: no format steering, legacy behaviour.
+  // Signals are present, but neither format meets its minimum acceptance criteria.
+  REVIEW_REQUIRED: 'FORMAT_REVIEW_REQUIRED',
+  // A decisive signal is missing: no NEW short-form derivative is authorized and
+  // nothing is steered by a guess, but long-form publication is NOT blocked (the
+  // long-form artifact's own compliance is Gate 2's job). See ADR-0040.
   UNDECIDED: 'FORMAT_UNDECIDED'
 });
 
@@ -45,8 +50,10 @@ const FORMAT_DECISION_VALUES = Object.freeze(Object.values(FORMAT_DECISION));
  * what was actually applied.
  */
 export const FORMAT_SELECTION_THRESHOLDS = Object.freeze({
-  // Long-form depth: enough substantiated material for a video longer than
-  // the short-form cap to be more than padding.
+  // First-video engineering floor: long-form requires at least 3 minutes
+  // of actual FFprobe-measured narration, not a word-count estimate.
+  LONG_FORM_MIN_DURATION_SECONDS: 180,
+  // Long-form depth: enough substantiated material for a video to be more than padding.
   LONG_FORM_MIN_VERIFIED_CLAIMS: 5,
   LONG_FORM_MIN_DISTINCT_SOURCES: 3,
   // A segment shorter than this is not a viable standalone short.
@@ -101,7 +108,6 @@ export function decideVideoFormat(signals, thresholds = FORMAT_SELECTION_THRESHO
     };
   }
 
-  const shortCap = SHORT_FORM_RENDER_DEFAULTS.MAX_DURATION_SECONDS;
   const reasons = [];
 
   const segmentSeconds = segment.selected ? segment.endSeconds - segment.startSeconds : 0;
@@ -114,17 +120,19 @@ export function decideVideoFormat(signals, thresholds = FORMAT_SELECTION_THRESHO
     reasons.push(`short-form: segment ${segmentSeconds}s is below the ${thresholds.SHORT_FORM_MIN_SECONDS}s minimum`);
   }
 
-  const longerThanShort = duration > shortCap;
+  const meetsLongFormDuration = duration >= thresholds.LONG_FORM_MIN_DURATION_SECONDS;
   const deepEnough =
     claims >= thresholds.LONG_FORM_MIN_VERIFIED_CLAIMS && sources >= thresholds.LONG_FORM_MIN_DISTINCT_SOURCES;
-  const longViable = longerThanShort && deepEnough;
+  const longViable = meetsLongFormDuration && deepEnough;
   if (longViable) {
     reasons.push(
-      `long-form: ${duration}s narration exceeds the ${shortCap}s short cap and evidence depth is sufficient ` +
-      `(${claims} verified claims, ${sources} distinct sources)`
+      `long-form: ${duration}s measured narration meets the ${thresholds.LONG_FORM_MIN_DURATION_SECONDS}s minimum ` +
+      `and evidence depth is sufficient (${claims} verified claims, ${sources} distinct sources)`
     );
-  } else if (!longerThanShort) {
-    reasons.push(`long-form: ${duration}s narration does not exceed the ${shortCap}s short cap, so it adds nothing over the short`);
+  } else if (!meetsLongFormDuration) {
+    reasons.push(
+      `long-form: ${duration}s measured narration is below the ${thresholds.LONG_FORM_MIN_DURATION_SECONDS}s minimum`
+    );
   } else {
     reasons.push(
       `long-form: evidence depth below policy default (${claims}/${thresholds.LONG_FORM_MIN_VERIFIED_CLAIMS} verified claims, ` +
@@ -146,28 +154,55 @@ export function decideVideoFormat(signals, thresholds = FORMAT_SELECTION_THRESHO
     decision = FORMAT_DECISION.SHORT_FORM_ONLY;
     rule = 'SHORT_ONLY_LONG_NOT_VIABLE';
   } else {
-    // Neither proven viable: do NOT steer. Recording LONG_FORM_ONLY here would
-    // exclude every configured short-form publication provider, which the
-    // pre-selector engine did not do. UNDECIDED = legacy behaviour (both
-    // formats stay eligible; the short-form stage reports its own outcome).
-    decision = FORMAT_DECISION.UNDECIDED;
-    rule = 'FALLBACK_NO_FORMAT_PROVEN';
-    reasons.push('neither format proven viable; no format steering applied (pre-selector behaviour preserved)');
+    // All decisive signals are present, and neither format meets its minimum.
+    // Fail closed: neither publication target is authorized until review.
+    decision = FORMAT_DECISION.REVIEW_REQUIRED;
+    rule = 'NO_FORMAT_MEETS_MINIMUMS';
+    reasons.push('neither format meets its minimum requirements; publication is blocked pending review');
   }
 
   return { decision, rule, reasons, missingSignals, viable };
 }
 
-/** Which formats a recorded decision authorises for publication. UNDECIDED / no decision = legacy: both. */
+/**
+ * Which formats a recorded decision authorises (ADR-0040). This is the single
+ * authority for every selector:
+ *   LONG_FORM_ONLY  long yes, short no
+ *   SHORT_FORM_ONLY long no,  short yes
+ *   BOTH            both
+ *   UNDECIDED       long yes, short no  (missing signal: no new short-form work)
+ *   REVIEW_REQUIRED neither             (no format met its minimum)
+ *   no decision     both (legacy items that never went through the selector)
+ * An unrecognised non-null value fails closed.
+ */
 export function formatsForDecision(decision) {
   switch (decision) {
     case FORMAT_DECISION.LONG_FORM_ONLY: return { longForm: true, shortForm: false };
     case FORMAT_DECISION.SHORT_FORM_ONLY: return { longForm: false, shortForm: true };
-    default: return { longForm: true, shortForm: true };
+    case FORMAT_DECISION.BOTH: return { longForm: true, shortForm: true };
+    case FORMAT_DECISION.UNDECIDED: return { longForm: true, shortForm: false };
+    case FORMAT_DECISION.REVIEW_REQUIRED: return { longForm: false, shortForm: false };
+    default: return decision == null
+      ? { longForm: true, shortForm: true }
+      : { longForm: false, shortForm: false };
   }
 }
 
-/** The FORMAT_* decision that EXCLUDES the given publication provider's target (or null if none does). */
+/** Every FORMAT_* decision that does NOT authorise the given publication target ('SHORT_FORM' | 'LONGFORM'). */
+export function decisionsExcludingTarget(target) {
+  if (target !== 'SHORT_FORM' && target !== 'LONGFORM') {
+    throw new Error(`decisionsExcludingTarget: unsupported target ${JSON.stringify(target)} (expected 'SHORT_FORM' or 'LONGFORM')`);
+  }
+  const key = target === 'SHORT_FORM' ? 'shortForm' : 'longForm';
+  return Object.values(FORMAT_DECISION).filter((d) => !formatsForDecision(d)[key]);
+}
+
+/** Every FORMAT_* decision that does NOT authorise the given publication provider's target. */
+export function decisionsExcludingProvider(provider) {
+  return decisionsExcludingTarget(publicationTargetForProvider(provider));
+}
+
+/** The single-format decision (LONG_FORM_ONLY / SHORT_FORM_ONLY) that excludes the provider's target. Selectors use decisionsExcludingProvider(), which also covers UNDECIDED and REVIEW_REQUIRED. */
 export function excludingDecisionForProvider(provider) {
   return publicationTargetForProvider(provider) === 'SHORT_FORM'
     ? FORMAT_DECISION.LONG_FORM_ONLY
@@ -283,19 +318,34 @@ function insertFormatDecision(storage, { runId, contentVersionId, decision, reas
  * decisive input); without it returns { outcome: 'NOT_YET_PRODUCED' } and
  * records nothing.
  */
-export function runFormatSelection({ storage, contentBriefId, runId = null }) {
+export function runFormatSelection({ storage, contentBriefId, runId = null, reconsiderUndecided = false }) {
   const nowISO = () => new Date().toISOString();
   const contentVersion = storage.get('SELECT * FROM content_versions WHERE content_brief_id = ?', [contentBriefId]);
   if (!contentVersion) return { outcome: 'STRUCTURAL_FAILURE', reason: 'CONTENT_VERSION_NOT_FOUND', decision: null };
 
   const existing = getFormatDecision(storage, contentVersion.id);
-  if (existing) return { outcome: 'ALREADY_DECIDED', decision: existing.decision, row: existing };
+  // Every decision is final and idempotent by default. The one deliberate
+  // exception (ADR-0040): a caller may pass reconsiderUndecided:true to
+  // re-evaluate an UNDECIDED item (it records only that a decisive signal was
+  // missing). A new row is appended only when the signals now yield a different
+  // decision; the latest row is the authority and the UNDECIDED row stays as
+  // history. The autonomous sweep never passes this flag.
+  if (existing && !(reconsiderUndecided && existing.decision === FORMAT_DECISION.UNDECIDED)) {
+    return { outcome: 'ALREADY_DECIDED', decision: existing.decision, row: existing };
+  }
 
   const longFormArtifact = storage.get('SELECT * FROM media_artifacts WHERE content_version_id = ?', [contentVersion.id]);
-  if (!longFormArtifact) return { outcome: 'NOT_YET_PRODUCED', reason: 'LONG_FORM_NOT_YET_RENDERED', decision: null };
+  if (!longFormArtifact) {
+    return existing
+      ? { outcome: 'ALREADY_DECIDED', decision: existing.decision, row: existing }
+      : { outcome: 'NOT_YET_PRODUCED', reason: 'LONG_FORM_NOT_YET_RENDERED', decision: null };
+  }
 
   const { signals, context, missingContext } = collectFormatSignals(storage, { contentVersion, longFormArtifact });
   const result = decideVideoFormat(signals);
+  if (existing && result.decision === FORMAT_DECISION.UNDECIDED) {
+    return { outcome: 'ALREADY_DECIDED', decision: existing.decision, row: existing };
+  }
   const snapshot = {
     rule: result.rule,
     reasons: result.reasons,
@@ -325,7 +375,11 @@ export function runFormatSelection({ storage, contentBriefId, runId = null }) {
 export function runFormatAwareShortForm({ storage, contentBriefId, artifactsDir, runId = null, produceShortForm }) {
   const selection = runFormatSelection({ storage, contentBriefId, runId });
   if (selection.outcome === 'DECIDED' || selection.outcome === 'ALREADY_DECIDED') {
-    if (!formatsForDecision(selection.decision).shortForm) {
+    const authorizedFormats = formatsForDecision(selection.decision);
+    if (!authorizedFormats.longForm && !authorizedFormats.shortForm) {
+      return { outcome: OUTCOME.FORMAT_REVIEW_REQUIRED, formatDecision: selection.decision, mediaArtifact: null };
+    }
+    if (!authorizedFormats.shortForm) {
       return { outcome: 'SHORT_FORM_NOT_SELECTED', formatDecision: selection.decision, mediaArtifact: null };
     }
   }

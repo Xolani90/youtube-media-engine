@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { config } from '../config/index.js';
+import { EVIDENCE_DECISION, validateCompletionEvidence } from '../autonomous/runOutcome.js';
 
 /**
  * SystemRun tracks a single autonomous execution (spec §16, §18, §19).
@@ -155,6 +156,44 @@ export class SystemRunRecorder {
       [new Date().toISOString(), status, stopReason, runId]
     );
     return info.changes;
+  }
+
+  /**
+   * Completion-integrity release. Persists ONE decision_log row
+   * (decision RUN_COMPLETION_EVIDENCE, subject_type 'system_run', reason = the
+   * evidence JSON) and releases the system_runs row in the SAME transaction,
+   * so a released row never exists without its evidence. The status written is
+   * `evidence.status` -- it is never supplied separately. An Owner-reclaimed
+   * row is never overwritten and gets no evidence row (finish() already
+   * skips it). Returns the number of system_runs rows updated.
+   */
+  finishWithEvidence(runId, evidence, { stopReason = null, ...rest } = {}) {
+    if (evidence === null || typeof evidence !== 'object' || typeof evidence.status !== 'string') {
+      throw new Error('finishWithEvidence requires an evidence object with a status');
+    }
+    // R-004 D6 defense-in-depth: reject contradictory/malformed fatal evidence at
+    // persistence boundary. Structural validation is not provenance proof.
+    if ('invocationFatal' in evidence) {
+      const checked = validateCompletionEvidence(evidence);
+      if (!checked.ok) {
+        throw new Error(`finishWithEvidence rejected invocation-fatal evidence: ${checked.reasons.join('; ')}`);
+      }
+      if (evidence.invocationFatal?.runId !== runId) {
+        throw new Error('finishWithEvidence rejected invocation-fatal evidence: invocationFatal.runId does not match runId');
+      }
+    }
+    return this.storage.transaction(() => {
+      const changes = this.finish(runId, { status: evidence.status, stopReason, ...rest });
+      if (changes > 0) {
+        this.logDecision(runId, {
+          subjectType: 'system_run',
+          subjectId: runId,
+          decision: EVIDENCE_DECISION,
+          reason: JSON.stringify(evidence)
+        });
+      }
+      return changes;
+    });
   }
 
   logDecision(runId, { subjectType, subjectId, decision, reason, provider = null, confidence = null, riskLevel = null, resultingState = null }) {

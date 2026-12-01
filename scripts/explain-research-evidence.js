@@ -11,6 +11,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import { explainEvidenceSources } from '../src/research/evidenceGrading.js';
+import { readFeedAnnotations, formatAnnotationBlock } from '../src/publisherFeeds/report.js';
 
 const policy = JSON.parse(fs.readFileSync(new URL('../config/research_policy.json', import.meta.url), 'utf8'));
 
@@ -68,6 +69,8 @@ export function run(dbPath, out = console.log) {
     const rows = explainLoadBearingClaims(db);
     if (rows.length === 0) out('[research-evidence] no load-bearing claims');
     for (const row of rows) out(formatClaimExplanation(row));
+    // Separate, labelled, non-evidentiary block printed AFTER and apart from the evidence explanation.
+    for (const a of readFeedAnnotations((sql, params) => db.prepare(sql).all(...params))) out(formatAnnotationBlock(a));
   } finally {
     db.close();
   }

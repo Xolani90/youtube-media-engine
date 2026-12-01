@@ -5,9 +5,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { LLMRouter } from '../../src/providers/llm/router.js';
+import { FORMAT_DECISION } from '../../src/media/formatSelection.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { AssetSourceProvider } from '../../src/providers/asset/AssetSourceProvider.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
@@ -15,6 +17,7 @@ import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { runAutonomousOperation } from '../../src/autonomous/runner.js';
 import { config } from '../../src/config/index.js';
+import { EVIDENCE_DECISION, classifyEvidence, validateCompletionEvidence } from '../../src/autonomous/runOutcome.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
 import briefPolicy from '../../config/brief_policy.json' with { type: 'json' };
 import scriptPolicy from '../../config/script_policy.json' with { type: 'json' };
@@ -143,7 +146,7 @@ class FakeAssetProvider extends AssetSourceProvider {
 }
 
 // ---------------------------------------------------------------- harness
-async function makeHarness({ onScript, onAssetAcquire } = {}) {
+async function makeHarness({ onScript, onAssetAcquire, seedFormat = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rehearsal-'));
   const storage = new SqliteStorageDriver({ dbPath: path.join(dir, 'rehearsal.db') });
   await storage.migrate();
@@ -205,7 +208,10 @@ async function makeHarness({ onScript, onAssetAcquire } = {}) {
   const productionDir = path.join(dir, 'production');
   const mediaDir = path.join(dir, 'media');
   const imagePath = makeFixtureImage(dir);
-  const assetProvider = new FakeAssetProvider({ imagePath, onAcquire: () => onAssetAcquire?.(storage, dir) });
+  const assetProvider = new FakeAssetProvider({ imagePath, onAcquire: () => {
+    if (seedFormat) seedRehearsalFormatDecision(storage);
+    onAssetAcquire?.(storage, dir);
+  } });
   const adapter = new MockYouTube();
 
   const run = (mode) => runAutonomousOperation({
@@ -317,7 +323,12 @@ function assertReachedPublicationBoundary(h, result) {
 
 test('1. SIMULATION: item traverses all stages to the Publication boundary; publication denied because the run is SIMULATION; adapter not called',
   { skip: skipReason }, async () => {
-    const h = await makeHarness();
+    // The fixture narration is below production policy minimums, so format
+    // selection would (correctly) choose SHORT_FORM_ONLY and the long-form
+    // publication boundary would never be reached. Seed LONG_FORM_ONLY, as the
+    // terminal-success scenario below already does, because this test is about
+    // the chain/authorization, not format policy.
+    const h = await makeHarness({ seedFormat: true });
     try {
       const auth = authFile(h.dir, []);
       // autonomy ON and LIVE process config: the ONLY reason for denial must be the run's own SIMULATION mode.
@@ -340,7 +351,8 @@ test('1. SIMULATION: item traverses all stages to the Publication boundary; publ
 
 test('2. LIVE + empty authorization: reaches Publication, AUTHORIZATION_DENIED, adapter not called',
   { skip: skipReason }, async () => {
-    const h = await makeHarness();
+    // See scenario 1: seed LONG_FORM_ONLY so the fixture reaches Publication.
+    const h = await makeHarness({ seedFormat: true });
     try {
       const auth = authFile(h.dir, []);
       const result = await withConfig({ runMode: 'LIVE', autonomousEnabled: true, authorizedFile: auth }, () => h.run('LIVE'));
@@ -363,6 +375,8 @@ test('3. LIVE + exact runtime action authorized: Handoff -> ... -> Publication -
     let authorizedActionId = null;
     let authPath = null;
     const h = await makeHarness({
+      // See scenario 1: seed LONG_FORM_ONLY so the fixture reaches Publication.
+      seedFormat: true,
       // The Owner approving the specific runtime action while the run is in progress: the id is read from the
       // pipeline's own content_versions row (it only exists once Brief has run) and written to the
       // authorization file, which the real D-C2 check re-reads on every call.
@@ -387,7 +401,15 @@ test('3. LIVE + exact runtime action authorized: Handoff -> ... -> Publication -
       assert.equal(h.adapter.calls.length, 1, 'adapter called exactly once');
       const request = h.adapter.calls[0];
       assert.equal(request.title, WORKING_TITLE);
-      assert.equal(request.mediaFilePath, h.storage.get('SELECT artifact_path p FROM media_artifacts').p);
+      // Stage 2C: the adapter uploads the immutable publication snapshot, never
+      // the mutable media artifact path that a later render could overwrite.
+      const artifact = h.storage.get('SELECT * FROM media_artifacts WHERE content_version_id = ?', [cv.id]);
+      const snapshot = h.storage.get('SELECT * FROM publication_snapshots WHERE content_version_id = ?', [cv.id]);
+      assert.ok(snapshot, 'publication snapshot is bound for this content version');
+      assert.equal(request.mediaFilePath, snapshot.snapshot_path);
+      assert.notEqual(request.mediaFilePath, artifact.artifact_path, 'adapter must not receive the mutable artifact path');
+      assert.equal(request.mediaChecksum, snapshot.snapshot_sha256);
+      assert.equal(fs.statSync(request.mediaFilePath).size, snapshot.snapshot_byte_length);
       const publication = h.storage.get('SELECT * FROM publications');
       assert.equal(publication.status, 'PUBLISHED');
       assert.equal(publication.provider_item_id, 'REHEARSAL_VIDEO_ID');
@@ -398,7 +420,8 @@ test('3. LIVE + exact runtime action authorized: Handoff -> ... -> Publication -
 
 test('3b. Owner workflow across invocations: LIVE run denied -> exact runtime action authorized -> second invocation publishes once',
   { skip: skipReason }, async () => {
-    const h = await makeHarness();
+    // See scenario 1: seed LONG_FORM_ONLY so the fixture reaches Publication.
+    const h = await makeHarness({ seedFormat: true });
     try {
       const auth = authFile(h.dir, []);
       await withConfig({ runMode: 'LIVE', autonomousEnabled: true, authorizedFile: auth }, async () => {
@@ -422,6 +445,169 @@ test('3b. Owner workflow across invocations: LIVE run denied -> exact runtime ac
         assert.equal(count(h.storage, 'SELECT COUNT(*) n FROM media_artifacts'), 1);
       });
     } finally { h.cleanup(); }
+  });
+
+test('real autonomous runner executes final compliance and publication through terminal success with completion evidence',
+  { skip: skipReason }, async () => {
+    let authorizedActionId = null;
+    let expectedContentVersionId = null;
+    let authPath = null;
+    let pendingObservation = null;
+    let pendingObserverError = null;
+    const expectedProvider = 'youtube'; // verified: harness uses MockYouTube (id youtube) and runner default single-provider publication path
+    const h = await makeHarness({
+      seedFormat: true,
+      onAssetAcquire: (storage) => {
+        const cv = storage.get('SELECT id FROM content_versions');
+        expectedContentVersionId = cv.id;
+        authorizedActionId = ACTION(cv.id);
+        fs.writeFileSync(authPath, JSON.stringify([authorizedActionId]));
+      }
+    });
+    try {
+      authPath = authFile(h.dir, []);
+
+      // Test-only observation boundary: wrap the mock adapter to inspect the
+      // committed PENDING claim through an independent SQLite connection
+      // before returning the normal mock success. No production code changed.
+      const originalPublish = h.adapter.publish.bind(h.adapter);
+      h.adapter.publish = async (request, context) => {
+        if (typeof expectedContentVersionId !== 'string' || expectedContentVersionId.length === 0) {
+          throw new Error('expected content version id must be established before adapter observation');
+        }
+        const observer = new Database(h.storage.db.name, { readonly: true, fileMustExist: true });
+        try {
+          const rows = observer.prepare(
+            'SELECT * FROM publications WHERE content_version_id = ? AND provider = ? ORDER BY created_at ASC, id ASC'
+          ).all(expectedContentVersionId, expectedProvider);
+          if (rows.length !== 1) {
+            throw new Error(`expected exactly 1 publication row during PENDING observation, found ${rows.length}`);
+          }
+          const row = rows[0];
+          if (row.status !== 'PENDING') {
+            throw new Error(`expected PENDING publication row before adapter success, found ${row.status}`);
+          }
+          if (row.provider !== expectedProvider || row.content_version_id !== expectedContentVersionId) {
+            throw new Error('independent PENDING observation returned mismatched publication identity');
+          }
+          const parsedRequest = JSON.parse(row.request_json);
+          pendingObservation = {
+            publicationId: row.id,
+            contentVersionId: row.content_version_id,
+            mediaArtifactId: row.media_artifact_id,
+            provider: row.provider,
+            status: row.status,
+            attemptCount: row.attempt_count,
+            requestTitle: parsedRequest.title,
+            requestMediaFilePath: parsedRequest.mediaFilePath
+          };
+        } catch (err) {
+          pendingObserverError = err;
+          throw err;
+        } finally {
+          observer.close();
+        }
+        return originalPublish(request, context);
+      };
+
+      const result = await withConfig({ runMode: 'LIVE', autonomousEnabled: true, authorizedFile: authPath }, () => h.run('LIVE'));
+
+      assert.equal(pendingObserverError, null, 'independent PENDING observation must not fail');
+      assert.ok(pendingObservation, 'adapter must observe committed PENDING claim before returning success');
+
+      // Real integrated happy path (runner + real stages + mock external boundary only).
+      assert.equal(result.mode, 'LIVE');
+      assert.equal(result.stopReason, 'no_work', 'successful LIVE run should stop with no remaining work');
+      assertReachedPublicationBoundary(h, result);
+
+      const cv = contentVersion(h);
+      assert.equal(cv.state, 'PUBLISHED');
+      assert.deepEqual(JSON.parse(fs.readFileSync(authPath, 'utf8')), [ACTION(cv.id)], 'exact runtime D-C2 action id must be authorized');
+      assert.equal(authorizedActionId, ACTION(cv.id));
+
+      assert.equal(h.adapter.calls.length, 1, 'publication adapter called exactly once');
+      const request = h.adapter.calls[0];
+      const artifact = h.storage.get('SELECT * FROM media_artifacts WHERE content_version_id = ?', [cv.id]);
+      const snapshot = h.storage.get('SELECT * FROM publication_snapshots WHERE content_version_id = ?', [cv.id]);
+      assert.ok(snapshot, 'publication snapshot is bound for this content version');
+      assert.equal(request.title, WORKING_TITLE);
+      assert.equal(request.mediaFilePath, snapshot.snapshot_path);
+      assert.equal(request.mediaChecksum, snapshot.snapshot_sha256);
+      assert.notEqual(request.mediaFilePath, artifact.artifact_path, 'adapter must not receive the mutable artifact path');
+      assert.equal(fs.statSync(request.mediaFilePath).size, snapshot.snapshot_byte_length);
+      assert.equal(pendingObservation.requestTitle, request.title);
+      assert.equal(pendingObservation.requestMediaFilePath, request.mediaFilePath);
+      assert.equal(pendingObservation.contentVersionId, cv.id);
+      assert.equal(pendingObservation.mediaArtifactId, artifact.id);
+      assert.equal(pendingObservation.provider, 'youtube');
+      assert.equal(pendingObservation.status, 'PENDING');
+      assert.equal(pendingObservation.attemptCount, 1);
+
+      const publication = h.storage.get('SELECT * FROM publications WHERE content_version_id = ? AND provider = ?', [cv.id, 'youtube']);
+      assert.equal(publication.id, pendingObservation.publicationId);
+      assert.equal(publication.status, 'PUBLISHED');
+      assert.equal(publication.provider_item_id, 'REHEARSAL_VIDEO_ID');
+      assert.equal(publication.provider_url, 'https://youtu.be/REHEARSAL_VIDEO_ID');
+      assert.equal(publication.content_version_id, cv.id);
+      assert.equal(publication.media_artifact_id, artifact.id);
+      assert.equal(publication.attempt_count, 1);
+      assert.equal(count(h.storage, `SELECT COUNT(*) n FROM decision_log WHERE decision = 'AUTHORIZATION_DENIED'`), 0);
+
+      // Completion-evidence contract (in-process APIs + persisted DB rows).
+      // PRODUCTION classification here means the evidence contract considers the run production-cleared;
+      // it does NOT prove real external YouTube publication because the adapter is a controlled mock.
+      const runRow = h.storage.get('SELECT * FROM system_runs WHERE id = ?', [result.runId]);
+      assert.ok(runRow, 'system_runs row must exist for the run');
+      assert.equal(runRow.status, 'COMPLETED');
+      assert.equal(runRow.mode, 'LIVE');
+
+      const evidenceRows = h.storage.all(
+        `SELECT * FROM decision_log WHERE run_id = ? AND decision = ? ORDER BY created_at ASC, id ASC`,
+        [result.runId, EVIDENCE_DECISION]
+      );
+      assert.equal(evidenceRows.length, 1, 'exactly one RUN_COMPLETION_EVIDENCE row for the run');
+      const evidenceRow = evidenceRows[0];
+      assert.equal(evidenceRow.subject_type, 'system_run');
+      assert.equal(evidenceRow.subject_id, result.runId);
+      assert.equal(evidenceRow.run_id, result.runId);
+
+      const parsedEvidence = JSON.parse(evidenceRow.reason);
+      const validated = validateCompletionEvidence(parsedEvidence);
+      assert.equal(validated.ok, true, `completion evidence must validate: ${validated.ok ? '' : validated.reasons.join('; ')}`);
+      const evidence = validated.evidence;
+      assert.equal(evidence.status, 'COMPLETED');
+      assert.equal(evidence.status, runRow.status, 'evidence status must match system_runs status');
+      assert.equal(evidence.mode, 'LIVE');
+      assert.equal(evidence.mode, runRow.mode, 'evidence mode must match system_runs mode');
+      assert.equal(evidence.v, 2, 'normal successful non-fatal run should persist v2 completion evidence');
+      assert.equal(Object.prototype.hasOwnProperty.call(evidence, 'invocationFatal'), false);
+
+      const classification = classifyEvidence(evidence);
+      assert.equal(classification.kind, 'PRODUCTION');
+
+      assert.ok(Array.isArray(evidence.items?.cleared) && evidence.items.cleared.length >= 1, 'at least one cleared item required');
+      const gate2Pass = h.storage.get(
+        `SELECT * FROM gate2_compliance_records WHERE content_version_id = ? AND decision = 'PASS' ORDER BY seq DESC LIMIT 1`,
+        [cv.id]
+      );
+      assert.ok(gate2Pass, 'real Gate2 PASS record must exist');
+      const cleared = evidence.items.cleared.find((item) => item.recordId === gate2Pass.id && item.contentVersionId === cv.id);
+      assert.ok(cleared, 'cleared evidence item must link to the actual Gate2 PASS record');
+      assert.equal(cleared.mediaArtifactId, gate2Pass.bound_media_artifact_id);
+      assert.equal(cleared.artifactChecksum, gate2Pass.bound_artifact_checksum);
+      assert.equal(cleared.mediaArtifactId, artifact.id);
+      assert.equal(cleared.artifactChecksum, artifact.artifact_checksum);
+      assert.equal(gate2Pass.bound_media_artifact_id, artifact.id);
+      assert.equal(gate2Pass.bound_artifact_checksum, artifact.artifact_checksum);
+
+      if (Array.isArray(evidence.items?.produced) && evidence.items.produced.length > 0) {
+        const produced = evidence.items.produced.find((item) => item.contentVersionId === cv.id && item.mediaArtifactId === artifact.id);
+        assert.ok(produced, 'if produced linkage exists, it must reference the real rendered artifact');
+        assert.equal(produced.artifactChecksum, artifact.artifact_checksum);
+      }
+    } finally {
+      h.cleanup();
+    }
   });
 
 test('4. Fact-check REJECT: runner stops at Fact-check (state SCRIPT_DRAFT); no production, asset, media or publication side effects',
@@ -475,3 +661,16 @@ test('5. Quality Gate BLOCK: runner stops with the item BLOCKED; no production, 
       assert.equal(count(h.storage, 'SELECT COUNT(*) n FROM assets'), 1, 'only the injected DISPUTED asset exists');
     } finally { h.cleanup(); }
   });
+
+/** Rehearsal fixture is far below production format minimums (about 10.5 s narration, 1 claim, 1 source).
+ *  Seed an explicit, labelled decision so the chain reaches Publication; the gate itself is covered by format-selection-e2e. */
+function seedRehearsalFormatDecision(storage) {
+  const cv = storage.get('SELECT id FROM content_versions');
+  storage.run(
+    `INSERT INTO decision_log (id, run_id, subject_type, subject_id, decision, reason, provider, config_snapshot, confidence, risk_level, resulting_state, created_at, stage)
+     VALUES (?, NULL, 'content_version', ?, ?, ?, NULL, '{}', NULL, NULL, NULL, ?, 'MEDIA_PRODUCTION')`,
+    [crypto.randomUUID(), cv.id, FORMAT_DECISION.LONG_FORM_ONLY,
+     'rehearsal_seeded_format_decision: fixture is below production policy minimums; seeded so the chain reaches Publication',
+     new Date().toISOString()]
+  );
+}

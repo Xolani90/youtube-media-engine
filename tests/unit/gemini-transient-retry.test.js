@@ -64,9 +64,10 @@ test('Retry-After on a 503 is honored; one larger than the 30s cap is not waited
   assert.deepEqual(b.sleeps, []);
 });
 
-test('abort / timeout / network failure is retried exactly once, then the error surfaces', async () => {
-  const abort = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
-  const first = make([abort, ok('recovered')]);
+test('timeout / network failure is retried exactly once, then the error surfaces', async () => {
+  // The adapter's own request timeout rejects with this exact shape (see geminiTimeoutReason).
+  const timeout = new DOMException('Gemini request timed out after 120000 ms', 'TimeoutError');
+  const first = make([timeout, ok('recovered')]);
   assert.equal((await first.provider.complete({ prompt: 'p' })).text, 'recovered');
   assert.equal(first.calls(), 2);
 

@@ -426,18 +426,15 @@ test('complete(): a request that never resolves is aborted after GEMINI_REQUEST_
     capturedSignal = init.signal;
     // Never resolves on its own -- only settles if the request is aborted.
     return new Promise((_resolve, reject) => {
-      init.signal.addEventListener('abort', () => {
-        const err = new Error('This operation was aborted');
-        err.name = 'AbortError';
-        reject(err);
-      });
+      // Real fetch rejects with signal.reason (verified on Node v22.23.3): the adapter's own TimeoutError.
+      init.signal.addEventListener('abort', () => reject(init.signal.reason));
     });
   };
   // A timeout/abort is now retried exactly once (bounded transient retry);
   // sleepImpl is injected so the 1s backoff never waits in real time.
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl: async () => {}, nowImpl: farClock() });
 
-  const pending = assert.rejects(() => provider.complete({ prompt: 'hi' }), /aborted/i);
+  const pending = assert.rejects(() => provider.complete({ prompt: 'hi' }), (err) => err.name === 'TimeoutError' && /timed out after 120000 ms/.test(err.message));
   // Let complete()'s pacing-slot await (a real microtask hop, since this is
   // the first call on a fresh instance) resolve before the timeout timer
   // this test is about is even registered.

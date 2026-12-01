@@ -75,6 +75,7 @@ export class SqliteStorageDriver extends StorageDriver {
       // ADR-0039 (B4): 0029 rebuilds both retry tables to widen the stage CHECK
       // with 'RESEARCH' (same rebuild/FK-toggle convention as 0017/0026).
       '0029_research_resumable_recovery.sql',
+      '0038_publication_snapshots_and_attempt_history.sql',
     ]);
 
     for (const file of files) {

@@ -234,45 +234,91 @@ const ABSTRACT_WORDS = new Set(('access beyond initial baseline baselines artifi
   'fast faster fastest ultrafast powerful advanced leading latest innovative seamless seamlessly integration integrated impact ' +
   'next-generation position positions adoption widespread effectively manage').split(/\s+/));
 
+// A sentence where a MODEL is what gets trained ("the AI was trained to...", "trained on public code", "training
+// data"): that is machine learning, never a seminar. "Training advisors to use AI" still means people.
+const MODEL_TRAINING = /\b(?:was|were|is|are|been|being|gets?|got)\s+(?:\w+\s+){0,2}trained\b|\btrained\s+(?:on|to|with|using)\b|\btraining\s+(?:data|datasets?|runs?|sets?|corpus|compute)\b|\b(?:model|models|llms?|neural network|networks?)\s+training\b/i;
+
 /**
- * Scene concept lexicon: narration patterns -> concrete, photographable stock queries. Generic business/tech
- * explainer vocabulary, not tied to one script. `queries[n]` are interchangeable variants; a repeat of the
- * same concept in a later scene takes the next variant so scenes do not all ask for the same picture.
+ * Scene concept lexicon: narration patterns -> concrete, photographable stock queries. Not tied to one script.
+ * `queries[n]` are interchangeable variants; a repeat of the same concept in a later scene takes the next
+ * variant so scenes do not all ask for the same picture.
+ *
+ * kind 'subject': names what the scene is ABOUT (a domain: security, restaurants, models...). Its matches weigh
+ *   double and it may lead the scene's queries. `vocab` (stemmed by tokens()) is what a picture of that subject
+ *   is tagged with; it feeds the scene's intent vocabulary, which the candidate gate checks hits against.
+ *   Deliberately no "data"/"digital": almost every chart or office photo carries them (a web-analytics
+ *   dashboard once passed a vulnerability scene on "data"); a narration that says "data" still adds it.
+ * kind 'generic': explainer vocabulary that fits many topics ("tools", "barriers", "training"). Its stock
+ *   queries depict small-business scenes, so it never leads ahead of the brief's own visual terms and
+ *   contributes nothing to the intent vocabulary.
+ * `unless`: a sentence matching it does not count for this concept (a model being trained is not a workshop).
  */
 const CONCEPTS = Object.freeze([
-  { id: 'training', re: /\b(train(?:ing|ers?|ed|s)?|workshops?|advisors?|coach(?:ing|es)?|mentor(?:ing|s)?|seminars?|classroom|lessons?|curriculum|academy|learning)\b/, queries: ['business training workshop', 'people attending seminar'] },
-  { id: 'partnership', re: /\b(partnerships?|partner(?:s|ed)?|collaborat\w*|alliance|agreements?|co-?develop\w*|joint)\b/, queries: ['business handshake partnership', 'two people shaking hands'] },
-  { id: 'ai', re: /\b(ai|artificial intelligence|machine learning|automation|chatgpt|technolog\w*|digital tools?)\b/, queries: ['software developer coding laptop', 'data center server room'] },
-  { id: 'tools', re: /\b(tools?|software|platforms?|subscriptions?|free access|hands-on|capabilit\w*)\b/, queries: ['person using laptop computer', 'typing on laptop keyboard'] },
-  { id: 'resources', re: /\b(playbooks?|resources?|guides?|toolkits?|templates?|handbooks?|guidelines?)\b/, queries: ['business planning notebook', 'open notebook pen desk'] },
-  { id: 'growth', re: /\b(long-term|scale|scaling|expand\w*|growth|grow\w*|rollout|roll out)\b/, queries: ['business growth chart', 'growing plant seedling'] },
-  { id: 'report', re: /\b(reports?|surveys?|stud(?:y|ies)|trends?|statistics|findings)\b/, queries: ['business analytics chart', 'data charts on screen'] },
-  { id: 'global', re: /\b(global\w*|worldwide|across the globe|international|nationwide|national)\b/, queries: ['world map network', 'globe connections'] },
-  { id: 'hurdles', re: /\b(hurdles?|challenges?|limited time|obstacles?|barriers?|struggl\w*|risks?|pressure)\b/, queries: ['busy business owner desk', 'stressed worker office'] },
-  { id: 'security', re: /\b(privacy|security|secure|reliab\w*|protect\w*|confidential\w*)\b/, queries: ['data security padlock', 'cyber security shield'] },
-  { id: 'team', re: /\b(employees?|staff|teams?|workers?|workforce)\b/, queries: ['small business team office', 'colleagues working together'] },
-  { id: 'local', re: /\b(local|neighbou?rhood|main street)\b/, queries: ['local shop owner', 'main street shops'] },
+  { id: 'training', kind: 'generic', unless: MODEL_TRAINING, re: /\b(train(?:ing|ers?|ed|s)?|workshops?|advisors?|coach(?:ing|es)?|mentor(?:ing|s)?|seminars?|classroom|lessons?|curriculum|academy|learning)\b/, queries: ['business training workshop', 'people attending seminar'] },
+  { id: 'partnership', kind: 'generic', re: /\b(partnerships?|partner(?:s|ed)?|collaborat\w*|alliance|agreements?|co-?develop\w*|joint)\b/, queries: ['business handshake partnership', 'two people shaking hands'] },
+  { id: 'cyber', kind: 'subject', re: /\b(cyber\w*|vulnerab\w*|exploit\w*|hack\w*|malware|ransomware|breach\w*|phishing|intrusions?|penetration test\w*|red team\w*|zero-?days?|bugs?|flaws?|patch(?:es|ed|ing)?|threats?|attackers?|malicious|defenders?|infosec)\b/, queries: ['cyber security code screen', 'hacker computer code', 'network security server room'], vocab: ['cyber', 'cybersecurity', 'security', 'hacker', 'hacking', 'hack', 'malware', 'virus', 'code', 'coding', 'programming', 'source', 'binary', 'matrix', 'terminal', 'server', 'network', 'firewall', 'encryption', 'padlock', 'lock', 'password', 'privacy', 'cyberspace', 'crime', 'attack', 'threat', 'protection', 'shield'] },
+  { id: 'ai', kind: 'subject', re: /\b(ai|artificial intelligence|machine learning|automation|chatgpt|technolog\w*|digital tools?)\b/, queries: ['software developer coding laptop', 'data center server room'], vocab: ['code', 'coding', 'programming', 'software', 'server', 'network', 'algorithm', 'circuit', 'processor', 'chip'] },
+  { id: 'tools', kind: 'generic', re: /\b(tools?|software|platforms?|subscriptions?|free access|hands-on|capabilit\w*)\b/, queries: ['person using laptop computer', 'typing on laptop keyboard'] },
+  { id: 'resources', kind: 'generic', re: /\b(playbooks?|resources?|guides?|toolkits?|templates?|handbooks?|guidelines?)\b/, queries: ['business planning notebook', 'open notebook pen desk'] },
+  { id: 'growth', kind: 'generic', re: /\b(long-term|scale|scaling|expand\w*|growth|grow\w*|rollout|roll out)\b/, queries: ['business growth chart', 'growing plant seedling'] },
+  { id: 'report', kind: 'generic', re: /\b(reports?|surveys?|stud(?:y|ies)|trends?|statistics|findings)\b/, queries: ['business analytics chart', 'data charts on screen'] },
+  { id: 'global', kind: 'generic', re: /\b(global\w*|worldwide|across the globe|international|nationwide|national)\b/, queries: ['world map network', 'globe connections'] },
+  { id: 'hurdles', kind: 'generic', re: /\b(hurdles?|challenges?|limited time|obstacles?|barriers?|struggl\w*|risks?|pressure)\b/, queries: ['busy business owner desk', 'stressed worker office'] },
+  { id: 'security', kind: 'subject', re: /\b(privacy|security|secure|reliab\w*|protect\w*|confidential\w*)\b/, queries: ['data security padlock', 'cyber security shield'], vocab: ['security', 'padlock', 'lock', 'shield', 'privacy', 'protection', 'encryption', 'password', 'safe', 'key', 'cyber'] },
+  { id: 'team', kind: 'generic', re: /\b(employees?|staff|teams?|workers?|workforce)\b/, queries: ['small business team office', 'colleagues working together'] },
+  { id: 'local', kind: 'generic', re: /\b(local|neighbou?rhood|main street)\b/, queries: ['local shop owner', 'main street shops'] },
   // Concrete photographable subjects for common explainer topics. Photos of real people and places, never
   // "technology" abstractions (those return AI art, robots and toys).
-  { id: 'restaurant', re: /\b(restaurants?|franchis\w*|caf[eé]s?|bakery|bakeries|menus?|kitchens?|diner|fast food|food service|takeaway|drive-?thru)\b/, queries: ['restaurant kitchen staff', 'cafe counter barista'] },
-  { id: 'cash', re: /\b(cash|cashiers?|registers?|point of sale|checkout|payments?|reconcil\w*|invoices?|accounting|bookkeeping)\b/, queries: ['cashier at checkout counter', 'accountant calculator desk'] },
-  { id: 'models', re: /\b(models?|llms?|gpt\S*|apis?|tokens?|inference|benchmarks?|parameters)\b/, queries: ['data center server room', 'software code on monitor'] },
-  { id: 'speed', re: /\b(faster|fastest|speed\w*|ultrafast|latency|real-?time|instant\w*)\b/, queries: ['stopwatch timer close up', 'fast moving light trails'] },
-  { id: 'developers', re: /\b(developers?|engineers?|programmers?|coding|software)\b/, queries: ['software developer coding laptop', 'programmer working at desk'] },
-  { id: 'savings', re: /\b(save[sd]?|savings|costs?|budgets?|revenue|profits?|margins?)\b/, queries: ['business budget planning desk', 'financial documents calculator'] }
+  { id: 'restaurant', kind: 'subject', re: /\b(restaurants?|franchis\w*|caf[eé]s?|bakery|bakeries|menus?|kitchens?|diner|fast food|food service|takeaway|drive-?thru)\b/, queries: ['restaurant kitchen staff', 'cafe counter barista'], vocab: ['restaurant', 'kitchen', 'cafe', 'coffee', 'chef', 'cook', 'food', 'bakery', 'menu', 'barista', 'waiter', 'dining', 'counter'] },
+  { id: 'cash', kind: 'subject', re: /\b(cash|cashiers?|registers?|point of sale|checkout|payments?|reconcil\w*|invoices?|accounting|bookkeeping)\b/, queries: ['cashier at checkout counter', 'accountant calculator desk'], vocab: ['cash', 'cashier', 'checkout', 'register', 'money', 'payment', 'calculator', 'accountant', 'accounting', 'invoice', 'receipt', 'finance', 'counter'] },
+  { id: 'models', kind: 'subject', re: /\b(models?|llms?|gpt\S*|apis?|tokens?|inference|benchmarks?|parameters)\b/, queries: ['data center server room', 'software code on monitor'], vocab: ['server', 'code', 'coding', 'programming', 'software', 'network', 'computing', 'processor', 'chip', 'circuit', 'algorithm'] },
+  { id: 'speed', kind: 'generic', re: /\b(faster|fastest|speed\w*|ultrafast|latency|real-?time|instant\w*)\b/, queries: ['stopwatch timer close up', 'fast moving light trails'] },
+  { id: 'developers', kind: 'subject', re: /\b(developers?|engineers?|programmers?|coding|software)\b/, queries: ['software developer coding laptop', 'programmer working at desk'], vocab: ['code', 'coding', 'programming', 'programmer', 'developer', 'software', 'source', 'html', 'css', 'javascript'] },
+  { id: 'savings', kind: 'generic', re: /\b(save[sd]?|savings|costs?|budgets?|revenue|profits?|margins?)\b/, queries: ['business budget planning desk', 'financial documents calculator'] }
 ]);
 
 function countMatches(re, text) {
   return (text.match(new RegExp(re.source, 'gi')) ?? []).length;
 }
 
-/** Ranks concepts for one scene: narration hits count once, heading hits twice. Highest first, lexicon order breaks ties. */
-function sceneConcepts(chunkText) {
+// The generic concepts' stock queries ARE small-business imagery. That is right for a business explainer and
+// wrong for any other topic, so the brief/script decide which ordering applies (see planScenes).
+const BUSINESS_TOPIC = /\b(small[- ]business(?:es)?|business owners?|entrepreneurs?|startups?|shops?|storefronts?|retail(?:ers)?|restaurants?|cafes?|franchis\w*|merchants?|smbs?|sbdc)\b/i;
+
+/**
+ * Ranks concepts for one scene: narration hits count once, heading hits twice; on a non-business topic subject
+ * concepts count double. A sentence matching a concept's `unless` is not evidence for it. Highest first,
+ * lexicon order breaks ties.
+ */
+function sceneConcepts(chunkText, { businessTopic = true } = {}) {
   const sentences = rawSentences(chunkText);
   return CONCEPTS.map((c, order) => {
-    const score = sentences.reduce((n, s) => n + countMatches(c.re, s) * (isHeading(s) ? 2 : 1), 0);
-    return { c, score, order };
+    const hits = sentences.reduce((n, s) => (c.unless && c.unless.test(s) ? n : n + countMatches(c.re, s) * (isHeading(s) ? 2 : 1)), 0);
+    return { c, score: hits * (!businessTopic && c.kind === 'subject' ? 2 : 1), order };
   }).filter((x) => x.score > 0);
+}
+
+// Words that describe almost any stock photo (people, offices, devices). They never vouch for a picture being
+// about the scene's subject, so they are left out of the intent vocabulary even when the narration uses them.
+export const GENERIC_INTENT_WORDS = Object.freeze(new Set(('business office people person man woman women men girl boy young ' +
+  'work working worker workers desk laptop computer notebook technology internet student students education study ' +
+  'startup company corporate beautiful lifestyle home job career success successful problem solution idea ideas ' +
+  'meeting communication strategy online modern professional happy smiling').split(/\s+/).map(stem)));
+
+/**
+ * The scene's intent vocabulary: what a picture for this scene should be ABOUT. Content words of the narration,
+ * the brief's curated visual terms and the vocabulary of the subject concepts the narration names. On a
+ * non-business topic generic stock-photo words (laptop, office, people...) are left out: there they never vouch
+ * for a picture. On a business explainer they ARE the subject and stay in. Never derived from the search query,
+ * so a bad query cannot vouch for its own hits.
+ */
+function sceneIntent(chunkText, terms, concepts, { businessTopic = true } = {}) {
+  const out = new Set();
+  const add = (w) => { if ((businessTopic || !GENERIC_INTENT_WORDS.has(w)) && !WEAK_QUERY_WORDS.has(w) && !ABSTRACT_WORDS.has(w)) out.add(w); };
+  tokens(chunkText).forEach(add);
+  terms.forEach((t) => tokens(t).forEach(add));
+  concepts.filter(({ c }) => c.kind === 'subject').forEach(({ c }) => c.vocab.forEach((v) => tokens(v).forEach(add)));
+  return [...out].sort();
 }
 
 /**
@@ -347,22 +393,31 @@ export function planScenes({ visualIdeas, scriptBody, fallbackQuery = null } = {
 
   // 2. Scene-specific candidates from the narration itself: concept queries (with repeat control) and one
   //    derived noun phrase.
+  // Business explainers keep the original ordering (concepts by score, curated terms only as a last resort).
+  // Any other topic: subject concepts and the brief's fitting visual terms lead, generic concepts follow.
+  const businessTopic = BUSINESS_TOPIC.test(`${visualIdeas ?? ''} ${scriptBody ?? ''}`);
   const conceptUse = new Map();
   const specific = chunks.map((chunk) => {
-    const ranked = sceneConcepts(chunk.text)
+    const matched = sceneConcepts(chunk.text, { businessTopic });
+    const ranked = matched
       .map((x) => ({ ...x, adj: x.score - 0.75 * (conceptUse.get(x.c.id) ?? 0) }))
       .sort((a, b) => b.adj - a.adj || a.order - b.order)
       .slice(0, 2);
-    const conceptQueries = ranked.map(({ c }) => {
+    const take = ({ c }) => {
       const n = conceptUse.get(c.id) ?? 0;
       conceptUse.set(c.id, n + 1);
       return c.queries[n % c.queries.length];
-    });
+    };
+    const rankedQueries = ranked.map((x) => ({ kind: x.c.kind, q: take(x) })); // rank order (business ordering)
+    const conceptQueries = rankedQueries.map((x) => x.q);
+    const subjectQueries = rankedQueries.filter((x) => x.kind === 'subject').map((x) => x.q);
+    const genericQueries = rankedQueries.filter((x) => x.kind !== 'subject').map((x) => x.q);
     // A derived phrase is allowed from a heading (an explicit topic label) or as the only scene-specific
     // signal; next to concept queries it only adds noise.
     const headings = rawSentences(chunk.text).filter(isHeading);
     const phrase = headings.length ? derivePhrase(headings.join(' ')) : (conceptQueries.length ? null : derivePhrase(chunk.text));
-    return { conceptQueries, phrase };
+    const fit = new Set([...tokens(chunk.text), ...matched.filter(({ c }) => c.kind === 'subject').flatMap(({ c }) => c.vocab.flatMap((v) => tokens(v)))]);
+    return { subjectQueries, genericQueries, conceptQueries, phrase, fit, intent: sceneIntent(chunk.text, terms, matched, { businessTopic }) };
   });
 
   // 3. Terms nothing in the narration supports fill only scenes that have no scene-specific query at all,
@@ -385,26 +440,47 @@ export function planScenes({ visualIdeas, scriptBody, fallbackQuery = null } = {
       if (t && !queries.some((x) => x.toLowerCase() === t.toLowerCase())) queries.push(t);
     };
     const mine = [...assigned[ci]].sort((a, b) => a - b);
-    // A curated term the narration mostly mentions leads; one that only brushes it follows the scene's own concepts.
+    // Order: a curated term the narration mostly mentions; the scene's subject concepts; the brief's curated
+    // visual terms (the topic's intended imagery); only then generic explainer concepts, whose stock queries
+    // depict small-business scenes and must never outrank the brief on an unrelated topic.
     const strong = mine.filter((ti) => (overlapOf.get(`${ti}:${ci}`) ?? 0) >= Math.ceil(termTokens[ti].length / 2));
     const weak = mine.filter((ti) => !strong.includes(ti));
     strong.forEach((ti) => push(terms[ti]));
-    specific[ci].conceptQueries.forEach(push);
-    weak.forEach((ti) => push(terms[ti]));
-    push(specific[ci].phrase);
-    // Generic but topic-relevant fallback: a curated term, rotated so neighbouring scenes differ.
+    if (businessTopic) {
+      // Original ordering, unchanged for business explainers.
+      specific[ci].conceptQueries.forEach(push);
+      weak.forEach((ti) => push(terms[ti]));
+      push(specific[ci].phrase);
+    }
+    if (!businessTopic) specific[ci].subjectQueries.forEach(push);
+    if (!businessTopic) weak.forEach((ti) => push(terms[ti]));
+    // A curated term that FITS this scene (shares a word with its narration or named subject) and is a real
+    // phrase (2+ words: single words mislead stock search) goes ahead of generic concepts, rotated so
+    // neighbouring scenes differ. A term that fits nowhere is never forced in here.
+    const avoid = new Set([firstQueries[ci - 1]].filter(Boolean).map((q) => q.toLowerCase()));
+    const rotate = (candidates) => candidates.map(({ t, ti }) => ({ t, ti, n: fallbackUse.get(ti) ?? 0 }))
+      .filter((x) => !avoid.has(x.t.toLowerCase()) && !queries.some((q) => q.toLowerCase() === x.t.toLowerCase()))
+      .sort((a, b) => a.n - b.n || a.ti - b.ti)[0];
+    if (!businessTopic && terms.length && !mine.length) {
+      const fitting = terms.map((t, ti) => ({ t, ti }))
+        .filter(({ t, ti }) => t.trim().split(/\s+/).length >= 2 && termTokens[ti].some((w) => specific[ci].fit.has(w)));
+      const pick = rotate(fitting);
+      if (pick) { push(pick.t); fallbackUse.set(pick.ti, pick.n + 1); }
+    }
+    if (!businessTopic) {
+      specific[ci].genericQueries.forEach(push);
+      push(specific[ci].phrase);
+    }
+    // Generic but topic-relevant fallback (unchanged): a curated term, rotated so neighbouring scenes differ.
     if (queries.length < 2 && terms.length) {
-      const avoid = new Set([firstQueries[ci - 1]].filter(Boolean).map((q) => q.toLowerCase()));
-      const pick = terms.map((t, ti) => ({ t, ti, n: fallbackUse.get(ti) ?? 0 }))
-        .filter((x) => !avoid.has(x.t.toLowerCase()) && !queries.some((q) => q.toLowerCase() === x.t.toLowerCase()))
-        .sort((a, b) => a.n - b.n || a.ti - b.ti)[0];
+      const pick = rotate(terms.map((t, ti) => ({ t, ti })));
       if (pick) { push(pick.t); fallbackUse.set(pick.ti, pick.n + 1); }
     }
     const head = queries.slice(0, MAX_SPECIFIC);
     firstQueries[ci] = head[0] ?? null;
     const whole = String(fallbackQuery ?? visualIdeas ?? '').trim();
     if (whole && !head.some((x) => x.toLowerCase() === whole.toLowerCase())) head.push(whole); // unchanged whole-video query stays the last resort
-    return { index: ci, total: chunks.length, span: chunk.span, text: chunk.text, queries: head };
+    return { index: ci, total: chunks.length, span: chunk.span, text: chunk.text, queries: head, intent: specific[ci].intent };
   });
   return plans;
 }

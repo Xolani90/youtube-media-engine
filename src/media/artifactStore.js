@@ -30,9 +30,33 @@ export function finalizeArtifact(tmpPath, finalPath) {
   return finalPath;
 }
 
-/** sha256 hex digest of a file's actual bytes (the rendered .mp4), as opposed to src/production/manifest.js's sha256() which hashes JSON text. */
+const HASH_CHUNK_SIZE = 1024 * 1024;
+
+/**
+ * sha256 hex digest of a file's actual bytes (the rendered .mp4), as opposed
+ * to src/production/manifest.js's sha256() which hashes JSON text.
+ *
+ * Streams the file in bounded chunks. A publication artifact can be hundreds
+ * of megabytes; `fs.readFileSync()` would materialize the whole file in RAM
+ * (untenable on the 3.83 GiB target host and unnecessary for a digest that is
+ * computed sequentially anyway). Behaviour is otherwise identical: the digest
+ * covers exactly the bytes on disk at read time, and I/O errors propagate to
+ * the caller unchanged.
+ */
 export function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(HASH_CHUNK_SIZE);
+    let position = 0;
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, HASH_CHUNK_SIZE, position);
+      if (read === 0) break;
+      hash.update(buffer.subarray(0, read));
+      position += read;
+    }
+  } finally {
+    try { fs.closeSync(fd); } catch { /* best effort */ }
+  }
   return hash.digest('hex');
 }

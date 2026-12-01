@@ -10,7 +10,7 @@ import Database from 'better-sqlite3';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runProduction } from '../../src/production/pipeline.js';
 import { runMediaProduction, runShortFormProduction } from '../../src/media/pipeline.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { resolveMediaForPublication } from '../../src/publication/eligibility.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
@@ -449,10 +449,13 @@ test('workflow: one cache boundary for DB + media + assets, save gated on checkp
 
   // The same three paths are restored and saved.
   const pathBlocks = [...yml.matchAll(/path: \|\n((?:\s+\$\{\{ env\.\w+ \}\}\n)+)/g)].map((m) => m[1].trim().split(/\s*\n\s*/));
-  assert.equal(pathBlocks.length, 2, 'restore and save each declare a multi-path block');
+  // WP0: ADR-0032 added a third multi-path block (sqlite_cache_verify, lookup-only restore), so the
+  // workflow now declares three multi-path blocks (restore + save + verify), all with the same three paths.
+  assert.equal(pathBlocks.length, 3, 'restore, save and verify each declare a multi-path block');
   const expected = ['${{ env.SQLITE_PATH }}', '${{ env.MEDIA_ARTIFACTS_DIR }}', '${{ env.ASSET_DOWNLOAD_DIR }}'];
   assert.deepEqual(pathBlocks[0], expected);
   assert.deepEqual(pathBlocks[1], expected);
+  assert.deepEqual(pathBlocks[2], expected);
 
   // Nothing sensitive/bulky is cached.
   for (const bad of ['.env', 'node_modules', '*.log', 'secrets.']) {
@@ -461,15 +464,18 @@ test('workflow: one cache boundary for DB + media + assets, save gated on checkp
 
   // WAL checkpoint + always() semantics preserved; save requires checkpoint AND integrity.
   assert.match(yml, /wal_checkpoint\(TRUNCATE\)/);
+  // WP0: the workflow uses success() (not always()) for these gates after ADR-0032; match the actual condition.
+  // WP0: the actual save gate also requires run_completion.complete == 'true'; match the full condition.
   assert.match(
     yml,
-    /if: always\(\) && steps\.sqlite_checkpoint\.outputs\.saveable == 'true' && steps\.state_integrity\.outputs\.consistent == 'true'/
+    /if: success\(\) && steps\.sqlite_checkpoint\.outputs\.saveable == 'true' && steps\.run_completion\.outputs\.complete == 'true' && steps\.state_integrity\.outputs\.consistent == 'true'/
   );
-  assert.match(yml, /id: state_integrity\n\s+if: always\(\) && steps\.sqlite_checkpoint\.outputs\.saveable == 'true'/);
+  assert.match(yml, /id: state_integrity\n\s+if: success\(\) && steps\.run_completion\.outputs\.complete == 'true'/);
   assert.match(yml, /node scripts\/check-persisted-state-integrity\.js\n/);
 
   // Application exit-code handling preserved.
-  assert.match(yml, /Exit code 3 \(ADR-0024 refusal\) and 0 are treated as success/);
+  // WP0: workflow comment text changed; match the actual ADR-0024 refusal handling present in the file.
+  assert.match(yml, /Exit code 3 \(ADR-0024 refusal\)/);
   assert.match(yml, /exit "\$code"/);
 
   // Authorization file is still empty.

@@ -518,7 +518,7 @@ test('A (multi-process): two simultaneous OS processes -> exactly one acquires, 
     const discoveryEntries = kids.filter((k) => k.out().stdout.includes('IN_DISCOVERY')).length;
     assert.equal(discoveryEntries, 1, 'Discovery started in exactly one process');
     assert.equal(runRows.length, 1);
-    assert.equal(runRows[0].status, 'COMPLETED');
+    assert.equal(runRows[0].status, 'COMPLETED_NO_WORK', 'no mandatory work was eligible: never ordinary COMPLETED');
     assert.equal(refusalRows.length, 1);
   } finally { e.cleanup(); }
 });

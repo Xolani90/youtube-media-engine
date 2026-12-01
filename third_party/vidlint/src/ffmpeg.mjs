@@ -27,13 +27,19 @@ export const ffprobePath = () => resolveBinary("VIDLINT_FFPROBE", "ffprobe");
 
 /**
  * Run a command to completion, capturing stdout and stderr as strings.
+ *
+ * `code` is returned exactly as Node reports it: a process killed by a signal
+ * has `code === null` and a non-null `signal`. Callers must treat either a
+ * non-zero code or a signal as a failure; never assume `null` means success.
+ *
  * @param {string} command
  * @param {string[]} args
- * @param {{ stderrLimit?: number }} [opts]
- * @returns {Promise<{ stdout: string, stderr: string, code: number }>}
+ * @param {{ stderrLimit?: number, timeoutMs?: number }} [opts]
+ * @returns {Promise<{ stdout: string, stderr: string, code: number|null, signal: string|null }>}
  */
 export function runCapture(command, args, opts = {}) {
   const stderrLimit = opts.stderrLimit ?? 8 * 1024 * 1024;
+  const timeoutMs = opts.timeoutMs ?? null;
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -46,8 +52,25 @@ export function runCapture(command, args, opts = {}) {
     const out = [];
     const err = [];
     let errLen = 0;
+    let timer = null;
+    let timedOut = false;
+    let settled = false;
 
-    child.on("error", (e) => reject(binaryMissingError(e, command)));
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(e);
+    };
+
+    if (timeoutMs !== null) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      }, timeoutMs);
+    }
+
+    child.on("error", (e) => fail(binaryMissingError(e, command)));
     child.stdout.on("data", (d) => out.push(d));
     child.stderr.on("data", (d) => {
       if (errLen < stderrLimit) {
@@ -55,11 +78,23 @@ export function runCapture(command, args, opts = {}) {
         errLen += d.length;
       }
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
+      if (timer) clearTimeout(timer);
+      if (settled) return;
+      if (timedOut) {
+        fail(new VidlintError(
+          `\`${command}\` timed out after ${timeoutMs}ms.`,
+          "FFMPEG_TIMEOUT",
+          { hint: "The media may be very large or ffmpeg may be stalled; retry with a longer timeout or inspect the input." },
+        ));
+        return;
+      }
+      settled = true;
       resolve({
         stdout: Buffer.concat(out).toString("utf8"),
         stderr: Buffer.concat(err).toString("utf8"),
-        code: code ?? 0,
+        code,
+        signal: signal ?? null,
       });
     });
   });
@@ -71,7 +106,7 @@ export function runCapture(command, args, opts = {}) {
  *
  * @param {string} command
  * @param {string[]} args
- * @returns {Promise<{ stdout: Buffer, stderr: string, code: number }>}
+ * @returns {Promise<{ stdout: Buffer, stderr: string, code: number|null, signal: string|null }>}
  */
 export function runCaptureBuffer(command, args) {
   return new Promise((resolve, reject) => {
@@ -92,8 +127,8 @@ export function runCaptureBuffer(command, args) {
       stderr += d.toString();
       if (stderr.length > 256 * 1024) stderr = stderr.slice(-256 * 1024);
     });
-    child.on("close", (code) => {
-      resolve({ stdout: Buffer.concat(out), stderr, code: code ?? 0 });
+    child.on("close", (code, signal) => {
+      resolve({ stdout: Buffer.concat(out), stderr, code: code ?? null, signal: signal ?? null });
     });
   });
 }
@@ -256,11 +291,16 @@ export function streamGrayFrames({ input, width, height, fps, onFrame, signal })
  * Several ffmpeg filters (silencedetect, ebur128, astats) only *report* through
  * stderr, so parsing that text is the supported way to read their results.
  *
+ * A required audio analysis only counts as complete when ffmpeg exits 0 and was
+ * not killed by a signal. Both conditions are checked here so a crashed or
+ * terminated decode can never be mistaken for a clean, empty result.
+ *
  * @param {string} input
  * @param {string} filterChain
+ * @param {{ runner?: typeof runCapture, timeoutMs?: number }} [opts]
  */
-export async function runAudioFilter(input, filterChain) {
-  const { stderr } = await runCapture(ffmpegPath(), [
+export async function runAudioFilter(input, filterChain, { runner = runCapture, timeoutMs } = {}) {
+  const { stderr, code, signal } = await runner(ffmpegPath(), [
     "-v", "info",
     "-nostdin",
     "-i", input,
@@ -268,6 +308,21 @@ export async function runAudioFilter(input, filterChain) {
     "-af", filterChain,
     "-f", "null",
     "-",
-  ]);
+  ], timeoutMs === undefined ? {} : { timeoutMs });
+
+  if (signal) {
+    throw new VidlintError(
+      `ffmpeg audio analysis of \`${input}\` was terminated by signal ${signal}.\n${String(stderr ?? "").trim()}`,
+      "FFMPEG_FAILED",
+      { hint: "The analysis did not complete, so the audio result is unknown and must not be treated as a pass." },
+    );
+  }
+  if (code !== 0) {
+    throw new VidlintError(
+      `ffmpeg audio analysis of \`${input}\` failed (exit code ${code}).\n${String(stderr ?? "").trim()}`,
+      "FFMPEG_FAILED",
+      { hint: "The audio result is unknown; fix the decode failure or treat the render as unverified." },
+    );
+  }
   return stderr;
 }

@@ -9,12 +9,18 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runProduction } from '../../src/production/pipeline.js';
 import { runMediaProduction, runShortFormProduction } from '../../src/media/pipeline.js';
 import { sha256File } from '../../src/media/artifactStore.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
+
+// WP0: finish and QC are orthogonal to what this suite verifies (motion descriptors, render spec, checksums)
+// and are covered by their own dedicated unit suites; disable them here to keep this integration suite
+// under the 120s per-test timeout. Motion itself stays ON (this suite is the motion integration test).
+process.env.FINISH_PROFILE = 'off';
+process.env.VIDEO_QC = 'off';
 
 // Ken Burns motion through the REAL pipeline: Production MVP -> runMediaProduction
 // (actual narration + FFmpeg + FFprobe) -> persisted media_artifacts row -> Gate 2 -> publication.

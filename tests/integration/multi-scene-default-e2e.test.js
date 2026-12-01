@@ -1,3 +1,8 @@
+// WP0: finish and QC are orthogonal to what this suite verifies (scene alignment, degraded reporting)
+// and are covered by their own dedicated unit suites; disable them to keep the file under the per-test timeout.
+process.env.FINISH_PROFILE = 'off';
+process.env.VIDEO_QC = 'off';
+
 /**
  * Multi-scene visuals by default: end-to-end through the REAL pipeline stages.
  *

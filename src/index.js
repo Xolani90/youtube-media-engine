@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { createStorage } from './storage/index.js';
-import { LLMRouter } from './providers/llm/router.js';
+import { LLMRouter, isLlmProviderFailure } from './providers/llm/router.js';
 import { detectContradiction as detectContradictionProd } from './research/contradictionDetector.js';
 import { RssSource } from './providers/opportunity/RssSource.js';
 import { PixabayAssetSourceProvider } from './providers/asset/PixabayAssetSourceProvider.js';
@@ -10,6 +10,7 @@ import { DuckDuckGoSearchProvider } from './providers/research/DuckDuckGoSearchP
 import { FallbackResearchSourceProvider } from './providers/research/FallbackResearchSourceProvider.js';
 import { runDiscoveryPipeline } from './discovery/pipeline.js';
 import { runAutonomousOperation } from './autonomous/runner.js';
+import { writeRunResultFileIfConfigured } from './autonomous/runResultFile.js';
 import { computeRawFeatures } from './discovery/featureComputation.js';
 import { config } from './config/index.js';
 import { prepareDiscoveryMemory, recordDiscoveryOutcomes } from './autonomous/discoveryMemory.js';
@@ -18,6 +19,7 @@ import { createDiscoveryEvaluationSchedule } from './autonomous/discoveryEvaluat
 import { SystemRunRecorder, assertRunAllowed, AUTONOMOUS_RUN_ACTIVE } from './state/SystemRun.js';
 import { resetRunDiagnostics, timeDiscovery, formatRunDiagnostics } from './diagnostics/runWorkloadDiagnostics.js';
 import { startTrace, traceAsync, traceSync, traceEvent } from './diagnostics/trace.js';
+import { classifyProviderError, ISOLATE, RESEARCH_FAILURE_NATURE } from './research/researchFailure.js';
 
 /**
  * Process exit code used when an invocation is REFUSED because another
@@ -25,6 +27,37 @@ import { startTrace, traceAsync, traceSync, traceEvent } from './diagnostics/tra
  * 0 (ran) and 1 (failed); nothing retries automatically.
  */
 export const REFUSED_EXIT_CODE = 3;
+
+/** decision_log.decision of the classified record written when a guarded run fails (subject = the system_run). */
+export const RUN_FAILED_DECISION = 'RUN_FAILED';
+
+/**
+ * Human-readable stop reason for ANY thrown value. An Error keeps its message exactly as before; a primitive
+ * or a message-less object is described instead of becoming NULL, and null/undefined never throw here.
+ */
+export function describeThrown(err) {
+  try {
+    if (err !== null && typeof err === 'object' && typeof err.message === 'string') return err.message;
+    return `non-Error thrown value (${err === null ? 'null' : typeof err}): ${String(err)}`;
+  } catch {
+    return `non-Error thrown value (${err === null ? 'null' : typeof err})`;
+  }
+}
+
+/**
+ * Classifies why a guarded run failed, from structured fields only (never the message text). LLM provider
+ * failures reuse the Research classifier (ADR-0039): TRANSIENT only when EVERY provider failure is a
+ * transport/timeout/429/5xx condition; auth/billing/no-usable-provider is INFRASTRUCTURE; anything else,
+ * and any non-provider error, is UNCLASSIFIED (fails closed). A permanent rejection is never reported as
+ * transient. Returns the per-provider evidence the decision rests on.
+ */
+export function classifyRunFailure(err) {
+  if (!isLlmProviderFailure(err)) return { nature: RESEARCH_FAILURE_NATURE.UNCLASSIFIED, basis: 'not_a_provider_failure', evidence: [] };
+  const verdict = classifyProviderError(err);
+  const evidence = (Array.isArray(err?.failures) && err.failures.length ? err.failures : [err])
+    .map((f) => ({ provider: f?.id ?? null, name: f?.name ?? null, code: f?.code ?? null, status: f?.status ?? null, causeCode: f?.causeCode ?? f?.cause?.code ?? null }));
+  return { nature: verdict === ISOLATE ? RESEARCH_FAILURE_NATURE.UNCLASSIFIED : verdict, basis: 'llm_provider_failure', evidence };
+}
 
 /**
  * Default Research sourceProvider selection (R0). TavilySearchProvider is
@@ -89,10 +122,17 @@ export async function runAutonomousEntrypoint(deps = {}) {
   const recorder = new SystemRunRecorder(storage);
   let guard = null;
   let released = false;
+  // True only when guardedRecorder.finishWithEvidence() has actually delegated to
+  // the underlying evidence-backed release. Used to distinguish "no evidence-backed
+  // release attempted" (Case A, plain-finish cleanup permitted) from "evidence-backed
+  // release attempted and failed" (Case B, plain finish forbidden).
+  let evidenceBackedReleaseAttempted = false;
   // Built as soon as Discovery's stats exist (see below) so the outer failure
   // release can persist it too. Stays null when Discovery itself never
   // returned, in which case no summary is written (column left untouched).
   let ceilingSummary = null;
+  // Which part of the run was executing, for the classified failure record below.
+  let phase = 'MIGRATE';
 
   try {
     await traceAsync('entrypoint.migrate', {}, () => storage.migrate());
@@ -121,6 +161,12 @@ export async function runAutonomousEntrypoint(deps = {}) {
       },
       finish: (runId, opts) => {
         const changes = recorder.finish(runId, opts);
+        released = true;
+        return changes;
+      },
+      finishWithEvidence: (runId, evidence, opts) => {
+        evidenceBackedReleaseAttempted = true;
+        const changes = recorder.finishWithEvidence(runId, evidence, opts);
         released = true;
         return changes;
       },
@@ -154,6 +200,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
       deps.discovery?.rawFeatures ??
       ((observation) => computeRawFeatures(observation, llmRouter));
 
+    phase = 'DISCOVERY_RSS_FETCH';
     const {
       candidates,
       failures,
@@ -194,6 +241,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
     // (fail closed), apply the cooldown policy, and mark admitted
     // observations NOT_EVALUATED -- BEFORE any Discovery LLM call. Only
     // currently-eligible observations enter the unmodified pipeline.
+    phase = 'DISCOVERY_MEMORY';
     const memory = traceSync('discovery.memory.prepare', { observations: observations.length }, () => prepareDiscoveryMemory({
       storage,
       observations,
@@ -228,6 +276,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
     const freshEvaluationBudget =
       deps.discovery?.freshEvaluationBudget ?? config.discoveryFreshEvaluationBudget;
 
+    phase = 'DISCOVERY_PIPELINE';
     const discoveryResult = await timeDiscovery(() => traceAsync('discovery.pipeline', { admitted: memory.admitted?.length }, () => runDiscoveryPipeline({
       storage,
       runId: deps.discovery?.runId ?? null,
@@ -274,6 +323,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
     // Record outcomes only after Discovery returned successfully. If
     // Discovery threw, the rows stay NOT_EVALUATED (non-suppressing). A
     // failed write fails closed: the runner does not start.
+    phase = 'DISCOVERY_OUTCOME_RECORDING';
     traceSync('discovery.recordOutcomes', {}, () => recordDiscoveryOutcomes({
       storage,
       plan: memory.plan,
@@ -281,6 +331,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
       now: deps.discovery?.now
     }));
 
+    phase = 'RUNNER';
     const runnerResult = await traceAsync('runner.operation', {}, () => runAutonomousOperation({
       ...deps,
       storage,
@@ -349,18 +400,47 @@ export async function runAutonomousEntrypoint(deps = {}) {
     // runner) must release the guard as FAILED. If the runner already
     // released it, this is skipped. If release itself cannot be written the
     // RUNNING row remains and the next invocation refuses (fail closed).
+    // The failure is classified (structured fields only) and attached to the error for the caller. Nothing
+    // in this handler may throw: a primitive (`throw 'x'`, `throw 123`, `throw null`), a frozen error or a
+    // hostile object must never mask the original value or skip the release below.
+    let failure;
+    try {
+      failure = { ...classifyRunFailure(err), phase };
+    } catch {
+      failure = { nature: RESEARCH_FAILURE_NATURE.UNCLASSIFIED, basis: 'classification_failed', evidence: [], phase };
+    }
+    try {
+      if (err !== null && typeof err === 'object' && Object.isExtensible(err)) err.runFailure = failure;
+    } catch {
+      // read-only / non-configurable property: the caller still gets the original error unchanged
+    }
     if (guard && !released) {
+      // Classified record of WHY the run failed, written before the release so it survives even if the
+      // release write fails. Best effort: it must never mask the original error or block the release.
       try {
-        recorder.finish(guard.id, {
-          status: 'FAILED',
-          stopReason: err.message,
-          // Only when Discovery's stats were already computed; otherwise the
-          // option is omitted and the column stays untouched.
-          ...(ceilingSummary ? { ceilingSummary } : {})
+        recorder.logDecision(guard.id, {
+          subjectType: 'system_run', subjectId: guard.id, decision: RUN_FAILED_DECISION,
+          reason: `${failure.nature}:${failure.phase}:${failure.basis}:${JSON.stringify(failure.evidence)}`
         });
       } catch {
-        // fail closed: RUNNING evidence stays for Owner reclamation
+        // the FAILED release below still records the failure
       }
+      if (!evidenceBackedReleaseAttempted) {
+        try {
+          recorder.finish(guard.id, {
+            status: 'FAILED',
+            stopReason: describeThrown(err),
+            // Only when Discovery's stats were already computed; otherwise the
+            // option is omitted and the column stays untouched.
+            ...(ceilingSummary ? { ceilingSummary } : {})
+          });
+        } catch {
+          // fail closed: RUNNING evidence stays for Owner reclamation
+        }
+      }
+      // Case B: evidence-backed release was attempted and failed. The runner has
+      // already failed closed and rethrown; do not call plain finish() here, as it
+      // would release a terminal run without its required RUN_COMPLETION_EVIDENCE.
     }
     throw err;
   } finally {
@@ -388,6 +468,13 @@ async function main() {
     process.exitCode = REFUSED_EXIT_CODE;
     return;
   }
+
+  // Completion-gate evidence for the scheduled workflow (inert unless
+  // AME_RUN_RESULT_FILE is set). Written ONLY after a normal, non-refused
+  // return and BEFORE the diagnostics below. It is a pointer to this run's
+  // system_runs row, not proof of success: the verifier checks the row. A
+  // write failure throws, so the process exits 1 and nothing is saved.
+  writeRunResultFileIfConfigured(result.runner?.runId);
 
   console.log(
     `Autonomous entrypoint complete: discovered=${result.discovery.stats.discovered}, ` +
@@ -462,7 +549,8 @@ async function main() {
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.log(formatRunDiagnostics());
-    console.error('Autonomous entrypoint failed:', err);
+    const f = err?.runFailure;
+    console.error(`Autonomous entrypoint failed${f ? ` (${f.nature} during ${f.phase}; run recorded FAILED)` : ''}:`, err);
     process.exitCode = 1;
   });
 }

@@ -8,6 +8,7 @@ import path from 'node:path';
 
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { LLMRouter } from '../../src/providers/llm/router.js';
+import { FORMAT_DECISION } from '../../src/media/formatSelection.js';
 import { OpportunitySource } from '../../src/providers/opportunity/OpportunitySource.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { AssetSourceProvider } from '../../src/providers/asset/AssetSourceProvider.js';
@@ -262,6 +263,7 @@ function makeHarness({ mode, failScript = false } = {}) {
   const assetProvider = new FakeAssetProvider({
     imagePath,
     onAcquire: () => {
+      seedRehearsalFormatDecision(storage);
       snap('during-asset-provisioning');
       if (mode === 'LIVE') {
         // The Owner approving the ONE exact runtime action while this single
@@ -460,7 +462,12 @@ test('E2. LIVE (safe mock adapter) via runAutonomousEntrypoint: one invocation r
       assert.deepEqual(JSON.parse(fs.readFileSync(h.authPath, 'utf8')), [ACTION(cv.id)], 'exactly one exact runtime action authorized');
       assert.equal(h.adapter.calls.length, 1, 'recording adapter called exactly once');
       assert.equal(h.adapter.calls[0].title, WORKING_TITLE);
-      assert.equal(h.adapter.calls[0].mediaFilePath, h.storage.get('SELECT artifact_path p FROM media_artifacts').p);
+      // Stage 2C: publication uploads the immutable snapshot, not the mutable
+      // media artifact path.
+      const artifactPath = h.storage.get('SELECT artifact_path p FROM media_artifacts').p;
+      const snapshotPath = h.storage.get('SELECT snapshot_path p FROM publication_snapshots').p;
+      assert.equal(h.adapter.calls[0].mediaFilePath, snapshotPath);
+      assert.notEqual(h.adapter.calls[0].mediaFilePath, artifactPath, 'adapter must not receive the mutable artifact path');
       const publication = h.storage.get('SELECT * FROM publications');
       assert.equal(publication.status, 'PUBLISHED');
       assert.equal(publication.provider_item_id, 'EP_REHEARSAL_VIDEO_ID');
@@ -534,3 +541,16 @@ test('E4. Failure inside a pipeline stage (Script provider throws) during the en
     });
   } finally { h.cleanup(); }
 });
+
+/** Rehearsal fixture is far below production format minimums (about 10.5 s narration, 1 claim, 1 source).
+ *  Seed an explicit, labelled decision so the chain reaches Publication; the gate itself is covered by format-selection-e2e. */
+function seedRehearsalFormatDecision(storage) {
+  const cv = storage.get('SELECT id FROM content_versions');
+  storage.run(
+    `INSERT INTO decision_log (id, run_id, subject_type, subject_id, decision, reason, provider, config_snapshot, confidence, risk_level, resulting_state, created_at, stage)
+     VALUES (?, NULL, 'content_version', ?, ?, ?, NULL, '{}', NULL, NULL, NULL, ?, 'MEDIA_PRODUCTION')`,
+    [crypto.randomUUID(), cv.id, FORMAT_DECISION.LONG_FORM_ONLY,
+     'rehearsal_seeded_format_decision: fixture is below production policy minimums; seeded so the chain reaches Publication',
+     new Date().toISOString()]
+  );
+}

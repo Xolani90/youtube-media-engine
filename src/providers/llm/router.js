@@ -149,7 +149,7 @@ export class LLMRouter {
         );
         return { result, providerUsed: provider.id, attempted };
       } catch (err) {
-        failures.push({
+        const detail = {
           id,
           error: err?.message ?? String(err),
           // Machine-readable details, preserved so callers can classify the
@@ -159,7 +159,11 @@ export class LLMRouter {
           finishReason: err?.finishReason ?? null,
           name: err?.name ?? null,
           causeCode: err?.cause?.code ?? null
-        });
+        };
+        // The provider's ORIGINAL error (e.g. undici's TypeError with its cause chain), kept for diagnosis.
+        // Non-enumerable: JSON serialisation and spreading of the detail are exactly as before.
+        Object.defineProperty(detail, 'original', { value: err, enumerable: false });
+        failures.push(detail);
       }
     }
 
@@ -168,6 +172,17 @@ export class LLMRouter {
     allFailed.failures = failures;
     throw allFailed;
   }
+}
+
+/**
+ * True for an error that means "the LLM provider layer could not answer" (every eligible provider failed,
+ * no provider was usable, or the cost/workload boundary refused) -- as opposed to a provider ANSWERING with
+ * content a caller then rejects. Structural only: reads the shapes this router and the cost/workload layers
+ * throw, never message text.
+ */
+export function isLlmProviderFailure(err) {
+  return Array.isArray(err?.failures) || err?.code === 'NO_USABLE_PROVIDER' ||
+    err?.name === 'BudgetExceededError' || err?.name === 'LlmWorkloadError';
 }
 
 export default LLMRouter;

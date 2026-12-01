@@ -9,12 +9,18 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runProduction } from '../../src/production/pipeline.js';
 import { runMediaProduction, runShortFormProduction } from '../../src/media/pipeline.js';
 import { verifyShortFormBinding, verifyGate2Pass } from '../../src/compliance/verify.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification, runGate2 } from '../helpers/gate2.js';
+
+// WP0: finish, QC and motion are orthogonal to what this suite verifies (Gate 2 binding, checksums, paths) and
+// are covered by their own dedicated unit suites; disable them to keep every test under the 120s per-test timeout.
+process.env.FINISH_PROFILE = 'off';
+process.env.VIDEO_QC = 'off';
+process.env.KEN_BURNS_MOTION = 'off';
 
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `sfbind-${Date.now()}-${Math.random()}.db`);

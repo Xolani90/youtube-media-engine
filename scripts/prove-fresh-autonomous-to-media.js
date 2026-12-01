@@ -21,9 +21,13 @@
 //   RSS_FEED_URLS, PIXABAY_API_KEY, and the LLM key for the configured
 //   LLM_PROVIDER_PRIORITY (default `gemini-free` -> GEMINI_FREE_API_KEY).
 //   TAVILY_API_KEY is optional (Research falls back to Google News RSS).
+//   DISCOVERY_TOP_K=1 EXACTLY (raw string; anything else, including unset, is a prerequisite failure, exit 2). The
+//   proof retains exactly one media_artifacts row and must not rely on the application default of 2.
 //
-// Exit codes: 0 = whole chain proven; 1 = chain did not reach/finish media
-// production or an assertion failed; 2 = missing prerequisite (no run made).
+// Exit codes (precedence, most severe first; see scripts/lib/finalizeProofRun.js): 5 = unexpected finalization
+// fault; 3 = evidence NOT retained/verified (temp dir kept); 1 = chain did not reach/finish media production or an
+// assertion failed; 2 = missing prerequisite (no run made); 4 = proof passed and evidence retained, but the temp
+// dir could not be removed; 0 = whole chain proven AND evidence retained and verified.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +35,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { selectMediaArtifactForRetention } from './lib/retainProofArtifacts.js';
+import { discoveryTopKPrerequisiteProblem } from './lib/proofPrerequisites.js';
+import { finalizeProofRun, combineExitCodes, reportUnexpectedError, PIPELINE_EXIT_CODE } from './lib/finalizeProofRun.js';
 
 // Safety: must be set BEFORE src/config is first imported.
 process.env.RUN_MODE = 'SIMULATION';
@@ -70,11 +77,15 @@ function histogram(storage, table) {
 
 async function main() {
   // ---------------------------------------------------------- prerequisites
-  const tools = { 'espeak-ng': toolVersion('espeak-ng', '--version'), ffmpeg: toolVersion('ffmpeg', '-version'), ffprobe: toolVersion('ffprobe', '-version') };
+  // config is imported first so the optional repo .env is loaded; the guard then validates the RAW env value the
+  // pipeline will see. At this point no temp dir, storage handle or provider exists, and a failure ends in exit 2 below.
   const { config } = await import('../src/config/index.js');
+  const missing = [];
+  const topKProblem = discoveryTopKPrerequisiteProblem(process.env);
+  if (topKProblem) missing.push(topKProblem); else log('DISCOVERY_TOP_K=1 (required exactly-one-artifact proof configuration)');
+  const tools = { 'espeak-ng': toolVersion('espeak-ng', '--version'), ffmpeg: toolVersion('ffmpeg', '-version'), ffprobe: toolVersion('ffprobe', '-version') };
   const priority = config.llmProviderPriority;
   const llmKeyVars = { 'gemini-free': 'GEMINI_FREE_API_KEY' };
-  const missing = [];
   for (const [t, v] of Object.entries(tools)) { log(`${t}: ${v ?? 'MISSING'}`); if (!v) missing.push(t); }
   log(`LLM_PROVIDER_PRIORITY (effective): ${priority.join(',')}`);
   for (const p of priority) {
@@ -111,6 +122,9 @@ async function main() {
   const dirs = { assets: path.join(dir, 'assets'), production: path.join(dir, 'production'), media: path.join(dir, 'media') };
   const storage = new SqliteStorageDriver({ dbPath: path.join(dir, 'fresh.db') });
   const checks = [];
+  let retentionSource = null;
+  let pipelineOk = false;   // set true only after every assertion passed; finalization decides the final verdict
+  let pipelineFailureReason = 'pipeline did not complete';
   const check = (name, ok, detail = '') => { checks.push({ name, ok }); log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? ` -- ${detail}` : ''}`); };
 
   try {
@@ -119,7 +133,7 @@ async function main() {
     const before = Object.fromEntries(SEED_TABLES.map((t) => [t, count(storage, t)]));
     for (const t of SEED_TABLES) log(`  ${t}: ${before[t]}`);
     check('disposable DB starts with zero content rows', SEED_TABLES.every((t) => before[t] === 0));
-    if (!SEED_TABLES.every((t) => before[t] === 0)) { process.exitCode = 1; return; }
+    if (!SEED_TABLES.every((t) => before[t] === 0)) { pipelineFailureReason = 'disposable DB was not empty'; process.exitCode = PIPELINE_EXIT_CODE; return; }
 
     // ------------------------------------------------ the real entrypoint
     log('\n== Running REAL runAutonomousEntrypoint() (live network + LLM) ==');
@@ -156,7 +170,10 @@ async function main() {
     for (const [stage, table] of Object.entries(tableFor)) {
       try { log(`${stage} (${table}): ${histogram(storage, table)}`); } catch (e) { log(`${stage} (${table}): unreadable (${e.message})`); }
     }
-    for (const t of ['gate', 'risk_assessments']) { try { log(`Final Compliance / gates (${t}): ${histogram(storage, t)}`); } catch { /* table optional */ } }
+    // Gate 2 / FINAL_COMPLIANCE decisions live in gate2_compliance_records (append-only), mirrored in
+    // decision_log (stage FINAL_COMPLIANCE). risk_assessments belongs to the Risk stage; empty is expected.
+    try { log(`Final Compliance (gate2_compliance_records): ${histogram(storage, 'gate2_compliance_records')}`); } catch (e) { log(`Final Compliance (gate2_compliance_records): unreadable (${e.message})`); }
+    try { log(`Final Compliance (decision_log): ${JSON.stringify(storage.all(`SELECT decision, COUNT(*) AS n FROM decision_log WHERE stage = 'FINAL_COMPLIANCE' GROUP BY decision`))}`); } catch { /* optional */ }
 
     log('\n== Research evidence ==');
     for (const rp of storage.all('SELECT * FROM research_projects')) {
@@ -192,6 +209,10 @@ async function main() {
     log('\n== Real media evidence ==');
     const art = storage.get('SELECT * FROM media_artifacts ORDER BY created_at LIMIT 1');
     if (art) {
+      // Retain only an UNAMBIGUOUS artifact: the fresh DB must hold exactly one media_artifacts row.
+      const sel = selectMediaArtifactForRetention(storage);
+      retentionSource = sel.row;
+      if (!sel.row) log(`  retention source not selected: ${sel.reason} (cleanup will be blocked)`);
       const usages = storage.all('SELECT asset_id FROM asset_usages WHERE content_version_id = ?', [art.content_version_id]).map((r) => r.asset_id);
       const asset = usages.length ? storage.get('SELECT * FROM assets WHERE id = ?', [usages[0]]) : null;
       const rights = asset ? storage.get('SELECT policy_id, policy_version, decision, reason FROM asset_verifications WHERE asset_id = ?', [asset.id]) : null;
@@ -241,17 +262,19 @@ async function main() {
     if (runError) check('entrypoint completed without throwing', false, runError.message);
 
     const allOk = checks.length > 0 && checks.every((c) => c.ok);
-    log(`\n${allOk ? 'RESULT: fresh autonomous run -> real media artifact PROVEN' : 'RESULT: NOT PROVEN (see FAIL lines / stage results above for the bottleneck)'}`);
-    if (!allOk) process.exitCode = 1;
+    pipelineOk = allOk;
+    pipelineFailureReason = allOk ? undefined : 'see FAIL lines / stage results above for the bottleneck';
+    // Preliminary only: the final verdict (PROVEN or not) is printed by finalizeProofRun after retention is verified.
+    log(`\nPipeline assertions: ${allOk ? 'ALL PASSED (preliminary; final status follows evidence retention)' : 'FAILED (see FAIL lines / stage results above for the bottleneck)'}`);
+    if (!allOk) process.exitCode = PIPELINE_EXIT_CODE;
   } finally {
-    try { storage.close(); } catch { /* ignore */ }
-    if (process.env.KEEP_TMP === '1') {
-      log(`KEEP_TMP=1: disposable dir KEPT for inspection: ${dir} (delete it yourself afterwards)`);
-    } else {
-      fs.rmSync(dir, { recursive: true, force: true });
-      log('Disposable dir removed.');
-    }
+    const retentionRoot = process.env.PROOF_RETENTION_DIR || path.join(os.homedir(), 'ame-proof-retention');
+    const fin = await finalizeProofRun({
+      storage, dir, retentionSource, keepTmp: process.env.KEEP_TMP === '1', retentionRoot, repoRoot: REPO_ROOT,
+      pipelineOk, pipelineFailureReason, log
+    });
+    process.exitCode = combineExitCodes(process.exitCode, fin.exitCode);
   }
 }
 
-main().catch((e) => { err(`UNEXPECTED: ${e.message}`); process.exitCode = 1; });
+main().catch((e) => { reportUnexpectedError(e, { proc: process, err }); });

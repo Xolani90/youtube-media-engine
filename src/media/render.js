@@ -1,7 +1,7 @@
 import { runFfmpeg } from './ffmpegFailure.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CAPTION_DEFAULTS } from './constants.js';
+import { CAPTION_DEFAULTS, RENDER_DEFAULTS } from './constants.js';
 
 // libass lays out SRT-derived subtitles on a 288-unit-high canvas and scales to the frame.
 const LIBASS_SRT_PLAY_RES_Y = 288;
@@ -99,6 +99,8 @@ export function renderSilentVideo({ visualTiming, width, height, fps, videoEncod
     '-f', 'concat', '-safe', '0', '-i', path.resolve(listPath),
     '-vf', vf,
     '-c:v', videoEncoder,
+    // Bounded lookahead + compensating CRF for libx264 (memory; see RENDER_DEFAULTS.X264_INTERMEDIATE_ARGS).
+    ...(videoEncoder === 'libx264' ? RENDER_DEFAULTS.X264_INTERMEDIATE_ARGS : []),
     '-pix_fmt', 'yuv420p',
     path.resolve(outputPath)
   ];

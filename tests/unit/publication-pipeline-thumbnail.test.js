@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublication as runPublicationReal } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { config } from '../../src/config/index.js';
 import { passGate2 } from '../helpers/gate2.js';
+import { failingQcGate } from '../helpers/publication-qc.js';
 
 /**
  * Phase 2B integration tests: thumbnail generation + YouTube thumbnail
@@ -242,6 +244,53 @@ test('a successful thumbnail is never re-uploaded on a subsequent call (idempote
     await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
     assert.equal(adapter.publishCalls.length, 1);
     assert.equal(adapter.thumbnailCalls.length, 1, 'a SUCCESS thumbnail must never be re-uploaded');
+  });
+
+  cleanup(storage, dbPath, mediaFilePath);
+});
+
+test('AUD-007. thumbnail retry refuses before D-C2 and publishThumbnail when fresh QC fails, and remains retryable', async () => {
+  const mediaFilePath = tmpMediaFile();
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath });
+  const adapter = new MockAdapterWithThumbnail({
+    publishResult: { status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'mock', providerItemId: 'VID-QC', providerUrl: 'https://youtu.be/VID-QC' },
+    thumbnailResultOrFn: { status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE, provider: 'mock' }
+  });
+
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const first = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(first.outcome, 'PUBLISHED');
+    assert.equal(first.publication.thumbnail_status, 'FAILED');
+    const callsAfterFirst = adapter.thumbnailCalls.length;
+    const grantsAfterFirst = storage.all(
+      `SELECT id FROM decision_log WHERE decision = 'AUTHORIZATION_GRANTED' AND subject_id = ?`,
+      [contentVersionId]
+    ).length;
+
+    const refused = await runPublication({
+      storage, contentBriefId, provider: 'mock', adapter,
+      videoQcOptions: { runQc: failingQcGate() }
+    });
+    assert.equal(refused.outcome, 'ALREADY_PUBLISHED', 'the video is not re-uploaded');
+    assert.equal(refused.publication.thumbnail_status, 'FAILED', 'a QC refusal leaves the thumbnail retryable');
+    assert.equal(adapter.publishCalls.length, 1, 'no second video upload');
+    assert.equal(adapter.thumbnailCalls.length, callsAfterFirst, 'publishThumbnail was not called');
+    assert.equal(
+      storage.all(`SELECT id FROM decision_log WHERE decision = 'AUTHORIZATION_GRANTED' AND subject_id = ?`, [contentVersionId]).length,
+      grantsAfterFirst,
+      'no new D-C2 grant was issued for the refused thumbnail attempt'
+    );
+    assert.ok(
+      storage.get(`SELECT id FROM decision_log WHERE decision = 'THUMBNAIL_VIDEO_QC_NOT_AUTHORIZING' AND subject_id = ?`, [contentVersionId]),
+      'the thumbnail QC refusal is durably recorded'
+    );
+
+    const retried = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(retried.outcome, 'ALREADY_PUBLISHED');
+    assert.equal(retried.publication.thumbnail_status, 'FAILED', 'the stubbed adapter still fails, but the retry was attempted');
+    assert.equal(adapter.thumbnailCalls.length, callsAfterFirst + 1, 'a later fresh QC pass permits the retry');
   });
 
   cleanup(storage, dbPath, mediaFilePath);

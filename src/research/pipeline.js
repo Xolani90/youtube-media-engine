@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { buildLinkBasis, LINK_BASIS } from '../compliance/provenanceBasis.js';
 import { RESEARCH_STAGE, RESEARCH_PROJECT_STATUS, RETRIEVAL_STATUS, EVIDENCE_STATUS, CLAIM_TYPE, CONTRADICTION_RESULT, CONTRADICTION_EXECUTION_STATE } from './constants.js';
 import { acquireSources } from './acquisition.js';
 import { describeDiscoveryOutcome, sanitizeDiscoveryText } from './discoveryDiagnostics.js';
@@ -116,12 +117,18 @@ function insertClaim(storage, { researchProjectId, claim, claimType, isLoadBeari
   return id;
 }
 
-function linkClaimSource(storage, { claimId, sourceId, role }, nowISO = () => new Date().toISOString()) {
+function linkClaimSource(storage, { claimId, sourceId, role, basis = null, basisDecisionId = null }, nowISO = () => new Date().toISOString()) {
   const id = crypto.randomUUID();
+  // ADR-0032 A1: record WHY this link exists (basis + the decision that made
+  // it + a hash of the source text as stored right now). When a valid triple
+  // cannot be formed the link is written as a legacy NULL-basis link, never
+  // with a basis it cannot prove.
+  const stamp = basis ? buildLinkBasis(storage, { basis, decisionId: basisDecisionId, sourceId }) : null;
   try {
     storage.run(
-      `INSERT INTO claim_sources (id, claim_id, source_id, role, created_at) VALUES (?, ?, ?, ?, ?)`,
-      [id, claimId, sourceId, role, nowISO()]
+      `INSERT INTO claim_sources (id, claim_id, source_id, role, created_at, basis, basis_decision_id, source_content_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, claimId, sourceId, role, nowISO(), stamp?.basis ?? null, stamp?.basisDecisionId ?? null, stamp?.sourceContentSha256 ?? null]
     );
     return { inserted: true, id };
   } catch (err) {
@@ -274,7 +281,7 @@ async function enrichEvidence({
     if (accepted && decision.result === VERIFICATION_RESULT.SUPPORTS) trace.supports += 1;
     else if (accepted && decision.result === VERIFICATION_RESULT.CONTRADICTS) trace.contradicts += 1;
     else trace.uncertain += 1;
-    logDecision(storage, {
+    const verificationDecisionId = logDecision(storage, {
       runId, stage: RESEARCH_STAGE.EVIDENCE_VERIFICATION, subjectType: 'claim', subjectId: claim.id,
       decision: decision.result, reason: accepted ? 'quote_validated' : (decision.rejectionReason ?? 'no_direct_support'),
       provider: decision.provider ?? null,
@@ -286,7 +293,11 @@ async function enrichEvidence({
     });
     if (!accepted) return;
     const role = decision.result === VERIFICATION_RESULT.SUPPORTS ? 'corroborating' : 'contradicting';
-    const link = linkClaimSource(storage, { claimId: claim.id, sourceId: decision.sourceId, role });
+    // Only SUPPORTS links carry a basis; contradicting links stay legacy.
+    const link = linkClaimSource(storage, {
+      claimId: claim.id, sourceId: decision.sourceId, role,
+      ...(role === 'corroborating' ? { basis: LINK_BASIS.EVIDENCE_VERIFICATION, basisDecisionId: verificationDecisionId } : {})
+    });
     if (link.inserted) {
       if (role === 'corroborating') trace.corroboratingLinksAdded += 1; else trace.contradictingLinksAdded += 1;
     }
@@ -784,7 +795,7 @@ async function runResearchBody({
         // Provider id + the candidate's own publication date. claimIdentity.js
         // trusts it only for specific providers and only to ground a month-only year.
         const publicationContext = { providerId: sourceProvider?.id, publishedAt: publishedAtBySourceId.get(source.id) ?? null };
-        logDecision(storage, {
+        const extractedDecisionId = logDecision(storage, {
           runId, stage: RESEARCH_STAGE.CLAIM_EXTRACTION, subjectType: 'source', subjectId: source.id,
           decision: 'EXTRACTED', reason: `${extraction.claims.length}_claims_proposed`, provider: extraction.providerUsed,
           configSnapshot: {
@@ -941,7 +952,7 @@ async function runResearchBody({
           }
 
           if (!claimSourceIds.get(claimId)?.has(source.id)) {
-            linkClaimSource(storage, { claimId, sourceId: source.id, role: isNewClaim ? 'primary' : 'corroborating' });
+            linkClaimSource(storage, { claimId, sourceId: source.id, role: isNewClaim ? 'primary' : 'corroborating', basis: LINK_BASIS.EXTRACTION, basisDecisionId: extractedDecisionId });
             if (!claimSourceIds.has(claimId)) claimSourceIds.set(claimId, new Set());
             claimSourceIds.get(claimId).add(source.id);
           }

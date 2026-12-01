@@ -218,8 +218,28 @@ export function motionPrescale(width, height) {
   return S;
 }
 
-/** The FFmpeg -vf chain for one motion clip. Pure string; fully determined by its arguments. */
-export function buildMotionFilter({ motion, width, height, fps, durationSeconds }) {
+/**
+ * Builds the crop filter for a motion clip. Legacy centred crop unless a valid
+ * saliency descriptor (strategy 'saliency') is supplied, in which case the crop
+ * is constructed directly in the scaled frame (Option B).
+ */
+export function buildSaliencyCropFilter(pw, ph, crop) {
+  const useSaliency = !!crop && crop.strategy === 'saliency' &&
+    typeof crop.focus_x === 'number' && Number.isFinite(crop.focus_x) &&
+    typeof crop.focus_y === 'number' && Number.isFinite(crop.focus_y) &&
+    Number.isInteger(crop.source_width) && crop.source_width > 0 &&
+    Number.isInteger(crop.source_height) && crop.source_height > 0;
+  if (!useSaliency) return `crop=${pw}:${ph}`;
+  const fx = crop.focus_x, fy = crop.focus_y;
+  const W = crop.source_width, H = crop.source_height;
+  return `crop=${pw}:${ph}:'min(iw-${pw},max(0,trunc((((${fx})/(${W}))*iw)-(${pw}/2)+0.5)))':'min(ih-${ph},max(0,trunc((((${fy})/(${H}))*ih)-(${ph}/2)+0.5)))'`;
+}
+
+/** The FFmpeg -vf chain for one motion clip. Pure string; fully determined by its arguments.
+ *  Optional `crop` is the per-segment saliency crop descriptor. When its strategy is
+ *  'saliency', the crop is constructed directly in the scaled frame (Option B); otherwise
+ *  the legacy centred crop (`crop=pw:ph`, FFmpeg default offsets) is used. */
+export function buildMotionFilter({ motion, width, height, fps, durationSeconds, crop }) {
   validateMotion(motion);
   validateOutputParams({ width, height, fps, durationSeconds });
   const frames = motionFrameCount(durationSeconds, fps);
@@ -235,7 +255,7 @@ export function buildMotionFilter({ motion, width, height, fps, durationSeconds 
     // Cover (fill) the frame, then zoompan crops/zooms inside it. Cover-fill is
     // what gives panning room; it crops edges of mismatched aspect ratios.
     `scale=${pw}:${ph}:force_original_aspect_ratio=increase:flags=lanczos`,
-    `crop=${pw}:${ph}`,
+    buildSaliencyCropFilter(pw, ph, crop),
     `zoompan=z='${z}':x='(iw-iw/zoom)*(${px})':y='(ih-ih/zoom)*(${py})':d=${frames}:s=${width}x${height}:fps=${fps}`,
     'setsar=1',
     'format=yuv420p'
@@ -258,7 +278,7 @@ function probeJson(file, extraArgs = []) {
  * Renders ONE silent motion clip from a still image. Throws MotionError on
  * any invalid input or failed/invalid output; never leaves a partial file.
  */
-export function renderMotionClip({ imagePath, outputPath, motion, width, height, fps, durationSeconds, videoEncoder = 'libx264' }) {
+export function renderMotionClip({ imagePath, outputPath, motion, width, height, fps, durationSeconds, videoEncoder = 'libx264', crop }) {
   validateMotion(motion);
   validateOutputParams({ width, height, fps, durationSeconds });
   if (typeof outputPath !== 'string' || outputPath.length === 0) throw new MotionError('MISSING_OUTPUT_PATH');
@@ -279,7 +299,7 @@ export function renderMotionClip({ imagePath, outputPath, motion, width, height,
   }
 
   const frames = motionFrameCount(durationSeconds, fps);
-  const vf = buildMotionFilter({ motion, width, height, fps, durationSeconds });
+  const vf = buildMotionFilter({ motion, width, height, fps, durationSeconds, crop });
   try {
     execFileSync(
       'ffmpeg',
@@ -344,7 +364,7 @@ export function prepareMotionClips({ visualTiming, width, height, fps, dir, tag,
       created.push(clipPath);
       renderMotionClip({
         imagePath: seg.location, outputPath: clipPath, motion: seg.motion,
-        width, height, fps, durationSeconds: seg.duration_seconds, videoEncoder
+        width, height, fps, durationSeconds: seg.duration_seconds, videoEncoder, crop: seg.crop
       });
       return { ...seg, location: clipPath, pre_rendered: true };
     });

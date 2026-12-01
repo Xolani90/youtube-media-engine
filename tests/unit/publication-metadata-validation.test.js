@@ -10,7 +10,7 @@ import {
 } from '../../src/publication/metadataValidation.js';
 import { buildPublicationRequest } from '../../src/publication/PublicationRequest.js';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { config } from '../../src/config/index.js';

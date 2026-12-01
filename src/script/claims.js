@@ -82,3 +82,62 @@ export function validateSectionFigures(sections, claimTextById, briefText = '') 
   }
   return { valid: true, reason: null };
 }
+
+// Verbatim-reuse guard defaults. A run of this many consecutive words copied
+// from claim text counts as reproduced wording; a narration field fails when
+// more than this share of its words sits inside such runs. A faithful
+// restatement keeps names and figures but not whole 8-word sequences.
+export const VERBATIM_DEFAULTS = Object.freeze({ min_run_words: 8, max_copied_ratio: 0.25 });
+
+function verbatimTokens(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/[‐-―−]/g, '-')
+    .replace(/(\d),(?=\d{3}\b)/g, '$1')
+    .replace(/[^a-z0-9%.\-\s]+/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.replace(/^[.\-]+|[.\-]+$/g, ''))
+    .filter(Boolean);
+}
+
+/** Share (0..1) of `text`'s words that lie inside a run of >= minRun words also found verbatim in `sourceTexts`. */
+export function verbatimCopiedRatio(text, sourceTexts, minRun = VERBATIM_DEFAULTS.min_run_words) {
+  const words = verbatimTokens(text);
+  if (words.length < minRun) return 0;
+  const runs = new Set();
+  for (const src of sourceTexts) {
+    const w = verbatimTokens(src);
+    for (let i = 0; i + minRun <= w.length; i++) runs.add(w.slice(i, i + minRun).join(' '));
+  }
+  const copied = new Set();
+  for (let i = 0; i + minRun <= words.length; i++) {
+    if (runs.has(words.slice(i, i + minRun).join(' '))) for (let j = i; j < i + minRun; j++) copied.add(j);
+  }
+  return copied.size / words.length;
+}
+
+/**
+ * Deterministic guard against narrating source wording as the channel's own:
+ * claims are near-verbatim source sentences, so a Script that repeats them
+ * reproduces the sources. Each section is compared with its own claims; the
+ * hook, narrative, counterpoints and conclusion with all eligible claims.
+ * Skipped (valid) when a section's claim text is unavailable, like
+ * validateSectionFigures. Lexical only: not semantic, not a legal judgment.
+ */
+export function validateScriptOriginalityAgainstClaims(parsed, claimTextById, options = {}) {
+  const minRun = options.min_run_words ?? VERBATIM_DEFAULTS.min_run_words;
+  const maxRatio = options.max_copied_ratio ?? VERBATIM_DEFAULTS.max_copied_ratio;
+  const pct = (r) => Math.round(r * 100);
+  for (const [i, section] of (parsed?.sections ?? []).entries()) {
+    const texts = (section.claim_ids ?? []).map((id) => claimTextById.get(id));
+    if (texts.length === 0 || texts.some((t) => typeof t !== 'string')) continue;
+    const ratio = verbatimCopiedRatio(section.content, texts, minRun);
+    if (ratio > maxRatio) return { valid: false, reason: `VERBATIM_CLAIM_TEXT_SECTION_${i + 1}_${pct(ratio)}PCT` };
+  }
+  const allClaims = [...claimTextById.values()];
+  for (const field of ['hook', 'narrative', 'counterpoints', 'conclusion']) {
+    const ratio = verbatimCopiedRatio(parsed?.[field], allClaims, minRun);
+    if (ratio > maxRatio) return { valid: false, reason: `VERBATIM_CLAIM_TEXT_${field.toUpperCase()}_${pct(ratio)}PCT` };
+  }
+  return { valid: true, reason: null };
+}

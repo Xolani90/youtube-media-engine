@@ -38,6 +38,15 @@ function sha256OfFile(p) {
   return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 }
 
+/**
+ * True only when the file at `file` still has the exact bytes analysed by QC.
+ * Never throws: a missing/unreadable file or an invalid hash is a mismatch.
+ */
+export function verifyVideoQcAnalysedBytes(file, analysedSha256) {
+  if (typeof analysedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(analysedSha256)) return false;
+  try { return sha256OfFile(file) === analysedSha256; } catch { return false; }
+}
+
 function errorResult(file, profile, reason, detail) {
   return {
     schema: VIDEO_QC_SCHEMA, verdict: 'ERROR', passed: false, profile, file,
@@ -133,7 +142,9 @@ export function writeFailedVideoQcReport({ dir, filename = 'video-qc.failed.json
  * { result, analysedSha256, blocked }. `blocked` is the single decision the pipeline acts on.
  */
 export function runVideoQcGate(file, stage, { env = process.env, ...opts } = {}) {
-  if (resolveVideoQcMode(env) === VIDEO_QC_MODE.OFF) return null;
+  if (resolveVideoQcMode(env) === VIDEO_QC_MODE.OFF) {
+    return { disabled: true, blocked: false, analysedSha256: null, result: null };
+  }
   const profile = VIDEO_QC_PROFILE_FOR_STAGE[stage];
   if (!profile) {
     return { result: errorResult(file, stage, 'unknown_stage', `no QC profile for stage ${stage}`), analysedSha256: null, blocked: true };

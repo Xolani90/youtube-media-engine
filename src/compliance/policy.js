@@ -21,7 +21,8 @@ export const POLICY_LOAD_FAILURE_CODE = Object.freeze({
   UNREADABLE: 'GATE2_POLICY_UNREADABLE',
   MALFORMED: 'GATE2_POLICY_MALFORMED',
   INVALID_VERSION: 'GATE2_POLICY_INVALID_VERSION',
-  INVALID_RULE_SET: 'GATE2_POLICY_INVALID_RULE_SET'
+  INVALID_RULE_SET: 'GATE2_POLICY_INVALID_RULE_SET',
+  INVALID_POLICY_ID: 'GATE2_POLICY_INVALID_POLICY_ID'
 });
 
 /**
@@ -32,10 +33,12 @@ export const POLICY_LOAD_FAILURE_CODE = Object.freeze({
  *
  * The pack must be a JSON object with a non-empty string `version` and a
  * `rules` array whose entries' `id`s are EXACTLY the five v1 rule IDs
- * (GC-001..GC-005): no missing id, no extra id, no duplicate.
+ * (GC-001..GC-005): no missing id, no extra id, no duplicate. It must also
+ * carry a non-empty string `policy_id` (ADR-0032 A3: every evaluation record
+ * binds the policy id), checked last so the earlier codes are unchanged.
  *
  * @param {string} [policyPath] - defaults to config.gate2PolicyPath, read at call time
- * @returns {{ version: string, ruleIds: string[] }} ruleIds sorted
+ * @returns {{ policyId: string, version: string, ruleIds: string[] }} ruleIds sorted
  * @throws {Gate2PolicyLoadError}
  */
 export function loadGate2Policy(policyPath = config.gate2PolicyPath) {
@@ -79,5 +82,8 @@ export function loadGate2Policy(policyPath = config.gate2PolicyPath) {
       `Gate 2 policy pack rule IDs must be exactly [${REQUIRED_RULE_IDS.join(', ')}]; found [${sorted.join(', ')}]`
     );
   }
-  return { version: parsed.version, ruleIds: sorted };
+  if (typeof parsed.policy_id !== 'string' || parsed.policy_id.trim().length === 0) {
+    throw new Gate2PolicyLoadError(POLICY_LOAD_FAILURE_CODE.INVALID_POLICY_ID, 'Gate 2 policy pack must have a non-empty string "policy_id"');
+  }
+  return { policyId: parsed.policy_id, version: parsed.version, ruleIds: sorted };
 }

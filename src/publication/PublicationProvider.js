@@ -42,6 +42,11 @@ export class PublicationProvider {
    *   request, quota exceeded, rejected content). Safe to treat as "no
    *   external side effect occurred."
    *
+   * Additive R-004/D6 candidate metadata (optional, never trusted fatality
+   * evidence): { d6: { eligible: boolean, failureKind: string|null }, ... }
+   * Adapters/pipeline may attach candidate metadata only. They must not inject
+   * trusted invocation-fatal evidence or force runner fatality.
+   *
    * AMBIGUOUS:
    *   { status: 'AMBIGUOUS', provider, reconciliationInfo, raw? }
    *   The provider's actual outcome could not be confirmed (timeout,

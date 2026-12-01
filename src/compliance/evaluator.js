@@ -4,6 +4,7 @@ import { sha256File } from '../media/artifactStore.js';
 import { SCRIPT_STAGE } from '../script/constants.js';
 import { BRIEF_STAGE } from '../brief/constants.js';
 import { RESEARCH_STAGE } from '../research/constants.js';
+import { validateLinkBasis } from './provenanceBasis.js';
 
 /**
  * Gate 2 / FINAL_COMPLIANCE v1 deterministic evaluator (ADR-0032 sections
@@ -221,8 +222,9 @@ function parseKeyClaims(raw) {
  * existing repository relationships (ADR-0032 section 8):
  *   script lineage: scripts.content_brief_id -> the script-generation ACCEPTED row keyed by that brief
  *   brief lineage:  content_briefs.research_project_id -> the brief-generation ACCEPTED row keyed by that research project
- *   source chain (only where key_claims lists claims): key_claims -> claim_sources -> sources -> the
- *     claim-extraction row keyed by each linked source id
+ *   source chain (only where key_claims lists claims): key_claims -> claim_sources, then per link:
+ *     legacy NULL-basis link -> sources -> the claim-extraction row keyed by the linked source id (original rule)
+ *     basis-stamped link (policy 1.1.0) -> validated by its recorded basis (see provenanceBasis.js)
  * Conservative: every required link must resolve deterministically to exactly
  * one row; absent or ambiguous lineage is incomplete (REVIEW). Nothing is invented.
  *
@@ -268,7 +270,11 @@ export function collectProvenance(storage, { script, brief }) {
   if (keyClaims.error) {
     reasons.push(keyClaims.error);
   } else if (keyClaims.chain) {
-    const sourceIds = new Set();
+    // Legacy (NULL-basis) links keep the original strict rule: every linked
+    // source needs exactly one EXTRACTED row. Basis-stamped links (policy
+    // 1.1.0) are each validated by their own recorded basis instead.
+    const legacySourceIds = new Set();
+    const claimLinkRefs = [];
     for (const claimId of keyClaims.ids) {
       const claim = storage.get('SELECT id, research_project_id FROM claims WHERE id = ?', [claimId]);
       if (!claim) { reasons.push(`KEY_CLAIM_UNKNOWN_${claimId}`); continue; }
@@ -276,11 +282,38 @@ export function collectProvenance(storage, { script, brief }) {
         reasons.push(`KEY_CLAIM_OUTSIDE_RESEARCH_PROJECT_${claimId}`);
         continue;
       }
-      const links = storage.all('SELECT DISTINCT source_id FROM claim_sources WHERE claim_id = ? ORDER BY source_id ASC', [claimId]);
+      const links = storage.all(
+        `SELECT DISTINCT claim_id, source_id, role, basis, basis_decision_id, source_content_sha256
+           FROM claim_sources WHERE claim_id = ? ORDER BY source_id ASC, basis_decision_id ASC`,
+        [claimId]
+      );
       if (links.length === 0) { reasons.push(`KEY_CLAIM_HAS_NO_SOURCE_${claimId}`); continue; }
-      for (const l of links) sourceIds.add(l.source_id);
+      let validBasisLinks = 0;
+      let basisLinks = 0;
+      for (const l of links) {
+        if (l.basis === null || l.basis === undefined) { legacySourceIds.add(l.source_id); continue; }
+        basisLinks += 1;
+        const verdict = validateLinkBasis(storage, l, { researchProjectId: brief.research_project_id });
+        if (verdict.ok) {
+          validBasisLinks += 1;
+          claimLinkRefs.push({
+            claim_id: claimId, source_id: l.source_id, basis: l.basis,
+            basis_decision_id: l.basis_decision_id, source_content_sha256: l.source_content_sha256
+          });
+        } else {
+          reasons.push(`LINK_BASIS_INVALID_${claimId}_${l.source_id}_${verdict.code}`);
+        }
+      }
+      // At least one valid evidence link per key claim: a claim whose every
+      // basis-stamped link failed (and that has no legacy link) has none.
+      if (basisLinks > 0 && validBasisLinks === 0 && !links.some((l) => l.basis === null || l.basis === undefined)) {
+        reasons.push(`KEY_CLAIM_NO_VALID_EVIDENCE_${claimId}`);
+      }
     }
-    for (const sourceId of [...sourceIds].sort()) {
+    // Added only when at least one basis link validated, so evidence for
+    // legacy-only chains is byte-for-byte what it was before.
+    if (claimLinkRefs.length > 0) refs.claim_links = claimLinkRefs;
+    for (const sourceId of [...legacySourceIds].sort()) {
       const source = storage.get('SELECT id, research_project_id FROM sources WHERE id = ?', [sourceId]);
       if (!source) { reasons.push(`SOURCE_UNKNOWN_${sourceId}`); refs.claim_extractions.push({ source_id: sourceId, decision_log_id: null }); continue; }
       if (brief.research_project_id && source.research_project_id !== brief.research_project_id) {

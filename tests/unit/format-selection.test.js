@@ -5,7 +5,9 @@ import {
   FORMAT_SELECTION_THRESHOLDS as T,
   decideVideoFormat,
   formatsForDecision,
-  excludingDecisionForProvider
+  excludingDecisionForProvider,
+  decisionsExcludingProvider,
+  decisionsExcludingTarget
 } from '../../src/media/formatSelection.js';
 import { SHORT_FORM_RENDER_DEFAULTS } from '../../src/media/constants.js';
 
@@ -51,14 +53,20 @@ test('too few distinct sources also fails long-form depth', () => {
   assert.equal(r.decision, FORMAT_DECISION.SHORT_FORM_ONLY);
 });
 
-test('narration at or below the short cap: long-form adds nothing -> SHORT_FORM_ONLY', () => {
+test('narration at the short cap is below the long-form minimum -> SHORT_FORM_ONLY', () => {
   const r = decideVideoFormat(signals({ narrationDurationSeconds: CAP, shortSegment: okSegment(CAP) }));
   assert.equal(r.decision, FORMAT_DECISION.SHORT_FORM_ONLY);
-  assert.ok(r.reasons.some((x) => x.includes('adds nothing over the short')));
+  assert.ok(r.reasons.some((x) => x.includes('below the')));
 });
 
-test('one second over the cap with deep material is long-viable', () => {
-  const r = decideVideoFormat(signals({ narrationDurationSeconds: CAP + 1 }));
+test('one second below the long-form minimum is not long-viable', () => {
+  const r = decideVideoFormat(signals({ narrationDurationSeconds: T.LONG_FORM_MIN_DURATION_SECONDS - 1 }));
+  assert.equal(r.viable.long, false);
+  assert.equal(r.decision, FORMAT_DECISION.SHORT_FORM_ONLY);
+});
+
+test('exactly at the measured long-form minimum is eligible when evidence is deep enough', () => {
+  const r = decideVideoFormat(signals({ narrationDurationSeconds: T.LONG_FORM_MIN_DURATION_SECONDS }));
   assert.equal(r.viable.long, true);
 });
 
@@ -74,15 +82,17 @@ test('segment exactly at the minimum is viable (boundary)', () => {
   assert.equal(r.viable.short, true);
 });
 
-test('neither format proven viable falls back to UNDECIDED (legacy: both formats eligible), flagged as fallback', () => {
+test('neither format meets its minimum -> REVIEW_REQUIRED and neither format authorized', () => {
   const r = decideVideoFormat(signals({
+    narrationDurationSeconds: 10,
     verifiedClaims: 0,
+    distinctSources: 0,
     shortSegment: { selected: false, reason: 'NO_VALID_SEGMENT' }
   }));
-  assert.equal(r.decision, FORMAT_DECISION.UNDECIDED);
-  assert.equal(r.rule, 'FALLBACK_NO_FORMAT_PROVEN');
+  assert.equal(r.decision, FORMAT_DECISION.REVIEW_REQUIRED);
+  assert.equal(r.rule, 'NO_FORMAT_MEETS_MINIMUMS');
   assert.deepEqual(r.viable, { long: false, short: false });
-  assert.deepEqual(formatsForDecision(r.decision), { longForm: true, shortForm: true });
+  assert.deepEqual(formatsForDecision(r.decision), { longForm: false, shortForm: false });
 });
 
 test('zero verified claims is a real zero, not a missing signal', () => {
@@ -127,7 +137,7 @@ test('decision is deterministic and does not mutate its input', () => {
   assert.equal(JSON.stringify(input), frozen);
 });
 
-test('only the three format decisions + UNDECIDED can ever be produced', () => {
+test('only declared format decisions can ever be produced', () => {
   const allowed = new Set(Object.values(FORMAT_DECISION));
   const grid = [];
   for (const d of [null, 10, 60, 61, 600]) {
@@ -140,12 +150,39 @@ test('only the three format decisions + UNDECIDED can ever be produced', () => {
   for (const g of grid) assert.ok(allowed.has(decideVideoFormat(g).decision));
 });
 
-test('formatsForDecision: UNDECIDED and unknown values keep legacy behaviour (both formats allowed)', () => {
+test('formatsForDecision (ADR-0040): UNDECIDED allows long-form only; REVIEW_REQUIRED blocks both; no decision retains legacy behaviour', () => {
   assert.deepEqual(formatsForDecision(FORMAT_DECISION.LONG_FORM_ONLY), { longForm: true, shortForm: false });
   assert.deepEqual(formatsForDecision(FORMAT_DECISION.SHORT_FORM_ONLY), { longForm: false, shortForm: true });
   assert.deepEqual(formatsForDecision(FORMAT_DECISION.BOTH), { longForm: true, shortForm: true });
-  assert.deepEqual(formatsForDecision(FORMAT_DECISION.UNDECIDED), { longForm: true, shortForm: true });
+  assert.deepEqual(formatsForDecision(FORMAT_DECISION.REVIEW_REQUIRED), { longForm: false, shortForm: false });
+  assert.deepEqual(formatsForDecision(FORMAT_DECISION.UNDECIDED), { longForm: true, shortForm: false });
   assert.deepEqual(formatsForDecision(undefined), { longForm: true, shortForm: true });
+  assert.deepEqual(formatsForDecision(null), { longForm: true, shortForm: true });
+  assert.deepEqual(formatsForDecision('UNKNOWN_FORMAT_DECISION'), { longForm: false, shortForm: false });
+});
+
+test('decisionsExcludingTarget accepts only SHORT_FORM and LONGFORM; anything else throws instead of getting long-form rules', () => {
+  assert.doesNotThrow(() => decisionsExcludingTarget('SHORT_FORM'));
+  assert.doesNotThrow(() => decisionsExcludingTarget('LONGFORM'));
+  for (const bad of ['LONG_FORM', 'short_form', '', undefined, null, 42]) {
+    assert.throws(() => decisionsExcludingTarget(bad), /unsupported target/, String(bad));
+  }
+});
+
+test('decisionsExcludingTarget / decisionsExcludingProvider derive from formatsForDecision (single authority)', () => {
+  const sorted = (a) => [...a].sort();
+  assert.deepEqual(sorted(decisionsExcludingTarget('SHORT_FORM')), sorted([
+    FORMAT_DECISION.LONG_FORM_ONLY, FORMAT_DECISION.UNDECIDED, FORMAT_DECISION.REVIEW_REQUIRED
+  ]));
+  assert.deepEqual(sorted(decisionsExcludingTarget('LONGFORM')), sorted([
+    FORMAT_DECISION.SHORT_FORM_ONLY, FORMAT_DECISION.REVIEW_REQUIRED
+  ]));
+  assert.ok(!decisionsExcludingTarget('LONGFORM').includes(FORMAT_DECISION.UNDECIDED), 'UNDECIDED must never exclude a long-form provider');
+  for (const p of ['youtube', 'mock']) assert.deepEqual(decisionsExcludingProvider(p), decisionsExcludingTarget('LONGFORM'), p);
+  for (const p of ['youtube_shorts', 'tiktok', 'facebook_reels']) assert.deepEqual(decisionsExcludingProvider(p), decisionsExcludingTarget('SHORT_FORM'), p);
+  for (const d of [FORMAT_DECISION.BOTH]) {
+    assert.ok(!decisionsExcludingTarget('SHORT_FORM').includes(d) && !decisionsExcludingTarget('LONGFORM').includes(d));
+  }
 });
 
 test('excludingDecisionForProvider maps providers to the decision that excludes their target', () => {

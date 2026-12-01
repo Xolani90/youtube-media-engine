@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { SCRIPT_STAGE } from './constants.js';
 import { checkBriefEligibility } from './eligibility.js';
 import { generateScriptFields, validateGeneratedScript } from './generate.js';
-import { validateScriptClaimReferences, buildClaimLinks, validateSectionFigures } from './claims.js';
+import { validateScriptClaimReferences, buildClaimLinks, validateSectionFigures, validateScriptOriginalityAgainstClaims } from './claims.js';
 import { canTransition, transition, InvalidTransitionError } from '../state/ContentStateMachine.js';
 import { isQuarantined, recordFailedAttemptIfRetryable, retryFields, FAILURE_NATURE, RETRY_STAGE } from '../state/StageRetryPolicy.js';
 
@@ -169,6 +169,17 @@ export async function createScript({ storage, contentBriefId, llmRouter, policy,
       logDecision(storage, {
         runId, stage: SCRIPT_STAGE.VALIDATION, subjectType: 'content_brief', subjectId: contentBriefId,
         decision: 'REJECTED', reason: figureCheck.reason, provider: generation.providerUsed,
+        configSnapshot: { model: generation.model, estimatedCost: generation.estimatedCost, isPaid: generation.isPaid, attempt: attemptsUsed }
+      });
+      continue;
+    }
+
+    const verbatimCheck = validateScriptOriginalityAgainstClaims(generation.parsed, claimTextById, policy?.verbatim_reuse);
+    if (!verbatimCheck.valid) {
+      lastFailureReason = verbatimCheck.reason;
+      logDecision(storage, {
+        runId, stage: SCRIPT_STAGE.VALIDATION, subjectType: 'content_brief', subjectId: contentBriefId,
+        decision: 'REJECTED', reason: verbatimCheck.reason, provider: generation.providerUsed,
         configSnapshot: { model: generation.model, estimatedCost: generation.estimatedCost, isPaid: generation.isPaid, attempt: attemptsUsed }
       });
       continue;

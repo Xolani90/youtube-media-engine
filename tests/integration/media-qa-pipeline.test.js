@@ -109,10 +109,16 @@ test('diagnostic only: a structurally valid but QA-defective render (all-black s
   const report = JSON.parse(fs.readFileSync(path.join(path.dirname(row.artifact_path), 'media-qa.json'), 'utf8'));
   const black = report.findings.find((f) => f.check === 'black_video');
   assert.ok(black, `black video must be recorded: ${JSON.stringify(report.findings)}`);
-  assert.equal(black.severity, 'FAIL_CANDIDATE');
+  assert.equal(black.severity, 'WARN');
   assert.equal(black.enforced, false);
   assert.equal(ctx.storage.get(`SELECT COUNT(*) AS n FROM stage_retry_state`).n, retryBefore);
   assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VALIDATION_FAILED'`, [ctx.contentVersionId]).length, 0);
+  const disabled = ctx.storage.all(`SELECT decision, reason FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_DISABLED'`, [ctx.contentVersionId]);
+  assert.equal(disabled.length, 1);
+  assert.equal(disabled[0].reason, 'video_qc_disabled_stage_long_form');
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 0);
+  assert.equal(fs.existsSync(path.join(path.dirname(row.artifact_path), 'video-qc.json')), false);
+  assert.equal(fs.existsSync(path.join(path.dirname(row.artifact_path), 'video-qc.failed.json')), false);
   ctx.cleanup();
 });
 
@@ -142,6 +148,72 @@ test('blocking video QC (default): a clean render records a checksum-bound video
   ctx.cleanup();
 });
 
+test('blocking video QC: bytes substituted between the pre-promotion check and rename are not persisted', async () => {
+  const ctx = await setup();
+  const dir = path.join(ctx.dirs.media, ctx.contentVersionId);
+  const finalPath = path.join(dir, 'video.mp4');
+  const originalRenameSync = fs.renameSync;
+  let injected = false;
+  fs.renameSync = function injectedRenameSync(src, dest, ...rest) {
+    if (!injected && path.resolve(dest) === path.resolve(finalPath) && path.basename(String(src)).startsWith('.video.tmp-')) {
+      injected = true;
+      fs.writeFileSync(src, Buffer.from('substituted-after-qc-before-rename'));
+    }
+    return originalRenameSync(src, dest, ...rest);
+  };
+  let res;
+  try {
+    res = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+  assert.equal(injected, true, 'the deterministic mutation must fire on the final artifact rename');
+  assert.equal(res.outcome, 'VALIDATION_FAILED', String(res.reason));
+  assert.equal(res.reason, 'video_qc_blocked_file_changed_after_qc');
+  assert.equal(ctx.storage.get('SELECT COUNT(*) AS n FROM media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]).n, 0);
+  assert.equal(fs.existsSync(finalPath), false, 'substituted bytes must not remain promoted');
+  assert.equal(fs.existsSync(path.join(dir, 'video-qc.json')), false, 'no bound success report may remain');
+  const failedPath = path.join(dir, 'video-qc.failed.json');
+  assert.equal(fs.existsSync(failedPath), true);
+  const failed = JSON.parse(fs.readFileSync(failedPath, 'utf8'));
+  assert.equal(failed.blocked, true);
+  assert.ok(failed.result.blocking.includes('file_changed_after_qc'));
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_BLOCKED'`, [ctx.contentVersionId]).length, 1);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 0);
+  ctx.cleanup();
+});
+
+test('after a substituted-byte block, a clean retry renders once with a QC report bound to the new artifact', async () => {
+  const ctx = await setup();
+  const dir = path.join(ctx.dirs.media, ctx.contentVersionId);
+  const finalPath = path.join(dir, 'video.mp4');
+  const originalRenameSync = fs.renameSync;
+  let injected = false;
+  fs.renameSync = function injectedRenameSync(src, dest, ...rest) {
+    if (!injected && path.resolve(dest) === path.resolve(finalPath) && path.basename(String(src)).startsWith('.video.tmp-')) {
+      injected = true;
+      fs.writeFileSync(src, Buffer.from('substituted-before-retry'));
+    }
+    return originalRenameSync(src, dest, ...rest);
+  };
+  try {
+    const blocked = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+    assert.equal(blocked.outcome, 'VALIDATION_FAILED', String(blocked.reason));
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+  const retry = runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  assert.equal(retry.outcome, 'RENDERED', String(retry.reason));
+  const rows = ctx.storage.all('SELECT * FROM media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].artifact_checksum, sha256File(rows[0].artifact_path));
+  const report = JSON.parse(fs.readFileSync(path.join(dir, 'video-qc.json'), 'utf8'));
+  assert.equal(report.file.sha256, rows[0].artifact_checksum);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_BLOCKED'`, [ctx.contentVersionId]).length, 1);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 1);
+  ctx.cleanup();
+});
+
 test('MEDIA_QA=off writes no report and no decision_log row; the render outcome is unchanged', async () => {
   const ctx = await setup();
   const res = withEnv('MEDIA_QA', 'off', () => runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media }));
@@ -161,5 +233,56 @@ test('short-form derivative records its own bound QA report', async () => {
   assert.equal(binding.bound, true);
   assert.equal(binding.artifactChecksum, short.mediaArtifact.artifact_checksum);
   assert.equal(JSON.parse(fs.readFileSync(reportPath, 'utf8')).context.stage, 'short_form');
+  ctx.cleanup();
+});
+
+test('short-form blocking video QC: bytes substituted between the pre-promotion check and rename are not persisted', async () => {
+  const ctx = await setup();
+  assert.equal(runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media }).outcome, 'RENDERED');
+  const dir = path.join(ctx.dirs.media, ctx.contentVersionId);
+  const finalPath = path.join(dir, 'video-short.mp4');
+  const originalRenameSync = fs.renameSync;
+  let injected = false;
+  fs.renameSync = function injectedRenameSync(src, dest, ...rest) {
+    if (!injected && path.resolve(dest) === path.resolve(finalPath) && path.basename(String(src)).startsWith('.video-short.tmp-')) {
+      injected = true;
+      fs.writeFileSync(src, Buffer.from('substituted-short-after-qc-before-rename'));
+    }
+    return originalRenameSync(src, dest, ...rest);
+  };
+  let res;
+  try {
+    res = runShortFormProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media });
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+  assert.equal(injected, true, 'the deterministic mutation must fire on the short-form final artifact rename');
+  assert.equal(res.outcome, 'VALIDATION_FAILED', String(res.reason));
+  assert.equal(res.reason, 'video_qc_blocked_file_changed_after_qc');
+  assert.equal(ctx.storage.get('SELECT COUNT(*) AS n FROM short_form_media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]).n, 0);
+  assert.equal(fs.existsSync(finalPath), false, 'substituted short-form bytes must not remain promoted');
+  assert.equal(fs.existsSync(path.join(dir, 'video-qc-short.json')), false, 'no bound short-form success report may remain');
+  const failedPath = path.join(dir, 'video-qc-short.failed.json');
+  assert.equal(fs.existsSync(failedPath), true);
+  const failed = JSON.parse(fs.readFileSync(failedPath, 'utf8'));
+  assert.equal(failed.blocked, true);
+  assert.ok(failed.result.blocking.includes('file_changed_after_qc'));
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_BLOCKED'`, [ctx.contentVersionId]).length, 1);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 1); // long-form only
+  ctx.cleanup();
+});
+
+test('VIDEO_QC=off persists an explicit disabled decision for short-form (no QC report/checksum fabricated)', async () => {
+  const ctx = await setup();
+  assert.equal(runMediaProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media }).outcome, 'RENDERED');
+  const short = withEnv('VIDEO_QC', 'off', () => runShortFormProduction({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, artifactsDir: ctx.dirs.media }));
+  assert.equal(short.outcome, 'RENDERED', String(short.reason));
+  const row = ctx.storage.get('SELECT * FROM short_form_media_artifacts WHERE content_version_id = ?', [ctx.contentVersionId]);
+  assert.ok(row, 'short-form artifact row persisted');
+  const disabled = ctx.storage.all(`SELECT decision, reason FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_DISABLED' AND reason = 'video_qc_disabled_stage_short_form'`, [ctx.contentVersionId]);
+  assert.equal(disabled.length, 1);
+  assert.equal(ctx.storage.all(`SELECT 1 FROM decision_log WHERE subject_id = ? AND decision = 'VIDEO_QC_RECORDED'`, [ctx.contentVersionId]).length, 1); // long-form only
+  assert.equal(fs.existsSync(path.join(path.dirname(row.artifact_path), 'video-qc-short.json')), false);
+  assert.equal(fs.existsSync(path.join(path.dirname(row.artifact_path), 'video-qc-short.failed.json')), false);
   ctx.cleanup();
 });

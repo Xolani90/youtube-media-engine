@@ -51,3 +51,62 @@ Invoked as an external CLI by `src/media/asrWorker.js` only when `ASR_PROVIDER=w
 | DejaVu Sans Bold (bundled font) | see assets/fonts/LICENSE-DejaVu.txt | DejaVu/Bitstream Vera license | already bundled |
 
 Used via `src/media/thumbnailCanvasWorker.js`, a child process called by `src/media/thumbnail.js`. No network access, no image loading, no system fonts. Set `THUMBNAIL_RENDERER=ffmpeg` to bypass it.
+
+## JEMA-derived media QA diagnostics (ported, not copied)
+
+Two diagnostic concepts were ported (not copied verbatim) from the MIT-licensed `JEMA-Software-Ltd/faceless-video-pipeline` repository (qc.py: `check_single_colour`, `check_filesize`), into `src/media/qaWorker.js`.
+
+| Component | License | Source |
+|---|---|---|
+| faceless-video-pipeline (JEMA Software Ltd) | MIT (Copyright (c) 2026 JEMA Software Ltd) | https://github.com/JEMA-Software-Ltd/faceless-video-pipeline |
+
+The original implementation is Python (Pillow + FFmpeg); the port is a Node.js reimplementation using existing FFmpeg infrastructure. Required MIT notice retained. Diagnostic-only; not enforced.
+
+## vidlint (vendored, enforced video QC)
+| Component | Version | License | Source |
+|---|---|---|---|
+| vidlint | 0.1.0, commit 219871459abb624984041186b6772f302038955b (2026-10-02) | MIT (Copyright (c) 2026 ai2922; full text in `third_party/vidlint/LICENSE`) | https://github.com/ai2922/vidlint |
+
+Vendored under `third_party/vidlint/` (`src/` otherwise unmodified; the unused `src/mcp/` server was removed). One local deviation is recorded in `third_party/vidlint/PROVENANCE.md`: the audio-analysis path was changed to fail closed on a non-zero/signal-terminated ffmpeg, a timeout, or a run with no usable ebur128 summary, so a failed required analysis cannot pass QC. Zero npm dependencies; it invokes the host's ffmpeg/ffprobe. Adapted by `src/media/videoQc.js` and `src/media/videoQcGate.js`: the gate is fail-closed, binds every verdict to the analysed file's SHA-256, and enforces `VIDEO_QC=enforce` for both long-form and short-form renders. Required MIT notice retained.
+
+## Smartcrop (vendored and adapted)
+
+| Component | License | Source |
+|---|---|---|
+| smartcrop.js v2.0.5 | MIT (Copyright (c) 2016 Jonas Wagner; header Copyright (C) 2018 Jonas Wagner) | https://github.com/jwagner/smartcrop.js (commit 027c207e58b969f741e845d24ad888ba3279bb8e) |
+
+Vendored into src/media/vendor/smartcrop.cjs and adapted in src/media/saliencyCrop.js / src/media/saliencyCropWorker.js. Used only as a local image-analysis helper via @napi-rs/canvas. No network access. Smartcrop is a framing proposal only; it provides no subject detection or subject-retention guarantee. Required MIT notice retained.
+
+## YouTube Bulk Uploader upload-ledger concepts (ported, not copied verbatim)
+
+| Component | License | Source |
+|---|---|---|
+| gsanders300/Youtube-Bulk-Uploader | MIT (Copyright (c) 2026 Geoff Sanders) | https://github.com/gsanders300/Youtube-Bulk-Uploader (commit ef4757d95ed95de5d94ec763da0d4030f776206e) |
+
+The durable-attempt ledger, success immutability, request-signature-bound resumable sessions, exact-version identity and provider-confirmation discipline were adapted from `src/youtube_bulk_uploader/state.py`, `src/youtube_bulk_uploader/uploader.py` and `tests/test_reliability.py` into `src/publication/uploadLedger.js` and `src/publication/reconciliation.js`. AME-specific changes: SHA-256 artifact identity, use of the existing SQLite storage driver, no OAuth/HTTP/CLI code, no privacy default, no automatic retry. Ledger hits are evidence only and never authorize publication, bypass Gate 2/rights checks, transition lifecycle state or retry an AMBIGUOUS attempt. Tests: `tests/unit/publication-upload-ledger.test.js`, `tests/integration/publication-reconciliation.test.js`, `tests/integration/publication-reconciliation-cli.test.js`. Operator access is via `scripts/reconcile-publication.js` (read-only list plus explicit-evidence apply; no provider call or auto-retry).
+
+Full MIT notice:
+
+```text
+MIT License
+
+Copyright (c) 2026 Geoff Sanders
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

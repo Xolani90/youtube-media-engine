@@ -87,6 +87,23 @@ For other platforms, install `espeak-ng` via your OS's package manager
 - `ALLOW_PAID_PROVIDERS=false` and all cost limits default to `0` (no budget) — a paid or
   nonzero-cost provider call is rejected until the Owner explicitly raises a limit.
 
+## Video QC (post-render blocking gate)
+
+Media production runs a blocking post-render video QC gate (`src/media/videoQcGate.js`) after
+render validation and before an artifact is promoted. The gate inspects the rendered file and
+fails closed: missing/malformed reports, spawn/timeout/crash errors, file changes during QC, and
+blocking QC findings prevent promotion.
+
+- **Default:** `VIDEO_QC=enforce` (also used when the variable is unset or unrecognized).
+- **Explicit disable:** `VIDEO_QC=off`, `0`, `false`, or `none` disables the blocking gate.
+- **Invalid/unknown values:** resolve to `ENFORCE` (fail closed).
+- **OFF observability:** when disabled, the pipeline records a `VIDEO_QC_DISABLED` decision with
+  content/stage context; it does **not** record a QC pass/report/checksum.
+- **Scheduled workflow:** `.github/workflows/scheduled-run.yml` explicitly pins `VIDEO_QC: enforce`.
+
+Disabling QC removes blocking post-render quality enforcement and should only be used in controlled
+contexts where the risk is understood.
+
 ## Docs
 - `docs/DECISIONS/0001-foundational-architecture.md` — architecture decision record for this phase.
 - `docs/DECISIONS/0010-autonomous-operation-scope-and-discovery-deferral.md` — scope of the

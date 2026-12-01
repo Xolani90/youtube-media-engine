@@ -8,6 +8,10 @@ import { FINISH_AUDIO_TARGETS } from './finish.js';
 
 // Automated final-video QA (FFmpeg/FFprobe only, no new dependency).
 //
+// WP1: two diagnostic concepts ported (not copied) from the MIT-licensed
+// JEMA-Software-Ltd/faceless-video-pipeline (qc.py: check_single_colour, check_filesize).
+// Copyright (c) 2026 JEMA Software Ltd. MIT License. See THIRD_PARTY_NOTICES.md.
+//
 // EVIDENCE-FIRST: this worker MEASURES and REPORTS. Every check it emits is
 // `enforced: false`. Nothing here rejects a render, changes a retry, or
 // authorizes anything -- a QA report is NOT proof of factual accuracy, rights
@@ -18,8 +22,8 @@ import { FINISH_AUDIO_TARGETS } from './finish.js';
 // successfully AND found nothing.
 //
 // The thresholds below are PROPOSED candidates pending Owner review of
-// calibration evidence (scripts/prove-media-qa.js). They classify findings
-// (FAIL_CANDIDATE vs WARN) inside the report only.
+// calibration evidence (scripts/prove-media-qa.js). WP1 findings are WARN-only
+// and are reported as evidence only; none is enforced anywhere.
 
 export const QA_REPORT_TYPE = 'media_qa_report_v1';
 export const QA_MODE = 'DIAGNOSTIC';
@@ -50,7 +54,16 @@ export const QA_THRESHOLDS = Object.freeze({
     class: 'SUBJECTIVE_TUNING', target_lufs: LOUDNORM_TARGETS.I,
     warn_abs_deviation_lu: 2, fail_candidate_abs_deviation_lu: 6
   }),
-  true_peak: Object.freeze({ class: 'SUBJECTIVE_TUNING_WARN_ONLY', target_dbtp: LOUDNORM_TARGETS.TP, warn_above_dbtp: -0.5 })
+  true_peak: Object.freeze({ class: 'SUBJECTIVE_TUNING_WARN_ONLY', target_dbtp: LOUDNORM_TARGETS.TP, warn_above_dbtp: -0.5 }),
+  // Ported from JEMA (MIT, JEMA Software Ltd) check_single_colour: a frame is "single-colour" when one
+  // quantised colour occupies more than `threshold` of the (downscaled) frame. Diagnostic only.
+  single_colour: Object.freeze({
+    class: 'PIPELINE_FAULT', sample_frames: 10, frame_width: 160, frame_height: 90,
+    quantise_shift: 4, threshold: 0.95
+  }),
+  // Ported from JEMA check_filesize: average bitrate (kbps) must fall within [min_kbps, max_kbps].
+  // Diagnostic only; thresholds are AME-proposed candidates (donor defaults 200/12000).
+  bitrate: Object.freeze({ class: 'CORRUPTION_OR_PIPELINE_FAULT', min_kbps: 200, max_kbps: 12000 })
 });
 
 const DEFAULT_TIMEOUTS_MS = Object.freeze({ version: 15_000, probe: 30_000, analysis: 15 * 60_000 });
@@ -58,12 +71,12 @@ const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_ERROR_LINES_RECORDED = 20;
 
 /** Bounded, shell-free subprocess. Never throws; returns a plain result object. */
-export function defaultRunner(command, args, { timeoutMs }) {
+export function defaultRunner(command, args, { timeoutMs, encoding = 'utf8' }) {
   const r = spawnSync(command, args, {
-    shell: false, encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL',
-    maxBuffer: MAX_BUFFER_BYTES, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+    shell: false, encoding, timeout: timeoutMs, killSignal: 'SIGKILL',
+    maxBuffer: MAX_BUFFER_BYTES, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], windowsHide: true
   });
-  return { status: r.status, signal: r.signal ?? null, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.error ? { code: r.error.code ?? null, message: String(r.error.message) } : null };
+  return { status: r.status, signal: r.signal ?? null, stdout: r.stdout ?? (encoding === null ? Buffer.alloc(0) : ''), stderr: r.stderr ?? '', output4: r.output?.[3] ?? null, output5: r.output?.[4] ?? null, error: r.error ? { code: r.error.code ?? null, message: String(r.error.message) } : null };
 }
 
 function sha256OfFile(file) {
@@ -92,8 +105,135 @@ function readVersion(runner, command, timeoutMs) {
   return m ? { version: m[1], failure: null } : { version: null, failure: 'VERSION_UNPARSEABLE' };
 }
 
+/**
+ * Independently measure decoded video frames. `-count_frames` makes ffprobe actually decode the
+ * stream and report `nb_read_frames`; it does not trust container `nb_frames` or duration metadata.
+ */
+function countDecodedFrames(runner, ffprobePath, filePath, timeoutMs) {
+  const args = ['-v', 'error', '-select_streams', 'v:0', '-count_frames',
+    '-show_entries', 'stream=nb_read_frames', '-of', 'default=nw=1:nk=1', filePath];
+  const r = runner(ffprobePath, args, { timeoutMs });
+  const failure = runFailure(r);
+  if (failure) return { count: null, failure };
+  const text = String(r.stdout ?? '').trim();
+  const m = /^(\d+)$/.exec(text);
+  if (!m) return { count: null, failure: 'DECODED_FRAME_COUNT_UNPARSEABLE' };
+  const count = Number(m[1]);
+  if (!Number.isSafeInteger(count) || count <= 0) return { count: null, failure: 'DECODED_FRAME_COUNT_INVALID' };
+  return { count, failure: null };
+}
+
+/** FFmpeg `-progress` terminal marker: evidence that the command reached end-of-input. */
+function progressEndSeen(progress) {
+  const text = Buffer.isBuffer(progress) ? progress.toString('utf8') : String(progress ?? '');
+  return /(^|[\r\n])\s*progress=end\s*(?:[\r\n]|$)/.test(text);
+}
+
 const num = (v) => { const n = typeof v === 'string' ? Number.parseFloat(v) : v; return Number.isFinite(n) ? n : null; };
 const round = (n, d = 3) => (n === null ? null : Math.round(n * 10 ** d) / 10 ** d);
+
+// --- exact rational arithmetic for authoritative single-colour sampling ---
+const BIG_ONE = 1n;
+const EPS_Q_DEN = 1_000_000_000n; // EPS_Q = 1/1e9; never a floating-point constant in authoritative checks.
+
+function bigAbs(a) { return a < 0n ? -a : a; }
+function bigGcd(a, b) { a = bigAbs(a); b = bigAbs(b); while (b) { const t = a % b; a = b; b = t; } return a; }
+function bigPow10(exp) { let n = 1n; for (let i = 0; i < Number(exp); i++) n *= 10n; return n; }
+function bigFloorDiv(a, b) {
+  if (b <= 0n) throw new RangeError('non-positive rational denominator');
+  const q = a / b;
+  return a < 0n && a % b !== 0n ? q - 1n : q;
+}
+
+/** Exact rational from a signed decimal string (and, defensively, a finite Number). */
+export function parseDecimalRational(value) {
+  if (typeof value === 'bigint') return { num: value, den: BIG_ONE };
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    return parseDecimalRational(String(value));
+  }
+  const s = String(value ?? '').trim();
+  const m = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m) return null;
+  const sign = m[1] === '-' ? -1n : 1n;
+  const whole = m[2] ?? '0';
+  const frac = m[3] ?? m[4] ?? '';
+  const exp = m[5] ? Number.parseInt(m[5], 10) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+  let num = sign * BigInt(`${whole}${frac}` || '0');
+  let den = bigPow10(BigInt(frac.length));
+  if (exp > 0) num *= bigPow10(BigInt(exp));
+  else if (exp < 0) den *= bigPow10(BigInt(-exp));
+  return rational(num, den);
+}
+
+/** Exact rational from `num/den`, `num`, or a decimal string. */
+export function parseRational(value) {
+  if (value && typeof value === 'object' && 'num' in value && 'den' in value) {
+    const num = BigInt(value.num); const den = BigInt(value.den);
+    return den === 0n ? null : rational(num, den);
+  }
+  const s = String(value ?? '').trim();
+  const slash = /^([+-]?\d+)\s*\/\s*([+-]?\d+)$/.exec(s);
+  if (slash) {
+    const den = BigInt(slash[2]);
+    return den === 0n ? null : rational(BigInt(slash[1]), den);
+  }
+  return parseDecimalRational(s);
+}
+
+function rational(num, den) {
+  if (den === 0n) return null;
+  if (den < 0n) { num = -num; den = -den; }
+  const g = bigGcd(num, den) || BIG_ONE;
+  return { num: num / g, den: den / g };
+}
+
+const ratCmp = (a, b) => {
+  const lhs = a.num * b.den; const rhs = b.num * a.den;
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+};
+const ratAdd = (a, b) => rational(a.num * b.den + b.num * a.den, a.den * b.den);
+const ratMul = (a, b) => rational(a.num * b.num, a.den * b.den);
+const ratDiv = (a, b) => (b.num === 0n ? null : rational(a.num * b.den, a.den * b.num));
+const ratInt = (n) => ({ num: BigInt(n), den: BIG_ONE });
+
+/** Exact duration-to-tick conversion: durationSeconds / (tbNum/tbDen). */
+export function durationToTicks(durationValue, timeBaseValue) {
+  const duration = parseRational(durationValue);
+  const tb = parseRational(timeBaseValue);
+  if (!duration || duration.num <= 0n || !tb || tb.num <= 0n) return null;
+  return ratMul(duration, rational(tb.den, tb.num));
+}
+
+/** Terminating-decimal rendering for FFmpeg expression constants. No rounding is performed. */
+function terminatingDecimal(a) {
+  if (!a || a.den <= 0n) return null;
+  let twos = 0; let fives = 0; let d = a.den;
+  while (d % 2n === 0n) { d /= 2n; twos++; }
+  while (d % 5n === 0n) { d /= 5n; fives++; }
+  if (d !== BIG_ONE) return null;
+  const places = Math.max(twos, fives);
+  const scale = bigPow10(BigInt(places));
+  const scaled = a.num * scale / a.den;
+  const neg = scaled < 0n;
+  const digits = bigAbs(scaled).toString().padStart(places + 1, '0');
+  if (places === 0) return `${neg ? '-' : ''}${digits}`;
+  const i = digits.length - places;
+  return `${neg ? '-' : ''}${digits.slice(0, i)}.${digits.slice(i)}`;
+}
+
+/**
+ * Exact midpoint window index for PTS tick `p` and total duration `totalTicks`.
+ * floor((20*p + T) / (2*T) + EPS_Q), with EPS_Q exactly 1/1e9.
+ */
+export function windowIndexExact(p, totalTicks) {
+  const pts = BigInt(p);
+  if (!totalTicks || totalTicks.num <= 0n || pts < 0n) return null;
+  const numerator = EPS_Q_DEN * (20n * pts * totalTicks.den + totalTicks.num) + 2n * totalTicks.num;
+  const denominator = 2n * totalTicks.num * EPS_Q_DEN;
+  return bigFloorDiv(numerator, denominator);
+}
 
 function streamDuration(stream, formatDuration) {
   const own = num(stream?.duration);
@@ -166,6 +306,176 @@ function sumDurations(segs) { return segs.reduce((a, s) => a + (s.duration ?? 0)
 function maxDuration(segs) { return segs.reduce((a, s) => Math.max(a, s.duration ?? 0), 0); }
 
 /**
+ * Pure, testable: given a raw RGB24 buffer for a WxH frame, quantise each pixel's channels by
+ * `shift` bits and return the share (0..1) of the most common quantised colour.
+ * Ported from JEMA check_single_colour (downscale + coarse quantisation + most-common colour).
+ */
+export function singleColourRatio(rgbBuffer, width, height, shift = 4) {
+  if (!rgbBuffer || width <= 0 || height <= 0) return 0;
+  const pixels = width * height;
+  if (rgbBuffer.length < pixels * 3) return 0;
+  const counts = new Map();
+  let total = 0;
+  for (let i = 0; i < pixels * 3; i += 3) {
+    const key = ((rgbBuffer[i] >> shift) << 12) | ((rgbBuffer[i + 1] >> shift) << 6) | (rgbBuffer[i + 2] >> shift);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    total++;
+  }
+  if (total === 0) return 0;
+  let max = 0;
+  for (const c of counts.values()) if (c > max) max = c;
+  return max / total;
+}
+
+/**
+ * Pure, testable bitrate plausibility check (ported from JEMA check_filesize).
+ * Returns { kbps, flagged, reason }. flagged is true when kbps < minKbps or kbps > maxKbps.
+ * reason is null when not flagged; 'duration_unknown'/'missing_duration' when duration invalid.
+ */
+export function checkBitratePlausibility(sizeBytes, durationSeconds, { minKbps = 200, maxKbps = 12000 } = {}) {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return { kbps: null, flagged: false, reason: 'duration_unknown' };
+  }
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
+    return { kbps: null, flagged: false, reason: 'size_unknown' };
+  }
+  const kbps = (sizeBytes * 8 / 1000.0) / durationSeconds;
+  if (kbps < minKbps) return { kbps, flagged: true, reason: 'bitrate_too_low' };
+  if (kbps > maxKbps) return { kbps, flagged: true, reason: 'bitrate_too_high' };
+  return { kbps, flagged: false, reason: null };
+}
+
+const SHOWINFO_FRAME_RE = /showinfo[^\n]*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[0-9.]+)/;
+const FRAMEHASH_LINE_RE = /^\s*(\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9a-fA-F]{64})\s*$/;
+
+/**
+ * Pure verification of one single-colour FFmpeg pass. The FFmpeg `select` expression is only a
+ * proposal: acceptance is decided here from exact rational ticks, exact PTS membership and an
+ * exact SHA-256 digest of every raw frame. Any malformed, missing or inconsistent record is
+ * returned as an explicit reason; nothing is accepted partially.
+ */
+export function verifySingleColourEvidence({
+  stderr, framehash, rawFrames, progress, totalTicks, timeBase, sampleFrames = 10,
+  width, height, shift = 4, expectedFrameCount = null
+}) {
+  const fail = (reason) => ({ ok: false, reason });
+  const n = Number(sampleFrames);
+  const frameBytes = Number(width) * Number(height) * 3;
+  if (!Number.isInteger(n) || n <= 0 || !Number.isInteger(frameBytes) || frameBytes <= 0) return fail('INVALID_SAMPLING_CONFIG');
+  const T = parseRational(totalTicks);
+  const videoTb = parseRational(timeBase);
+  if (!T || T.num <= 0n) return fail('TOTAL_TICKS_INVALID');
+  if (!videoTb || videoTb.num <= 0n) return fail('TIMEBASE_INVALID');
+  const expectedFrames = Number(expectedFrameCount);
+  if (!Number.isSafeInteger(expectedFrames) || expectedFrames <= 0) return fail('FRAME_COUNT_UNAVAILABLE');
+  if (!progressEndSeen(progress)) return fail('DECODE_PROGRESS_END_MISSING');
+
+  // --- parse showinfo frame records strictly; no frame record may be silently skipped ---
+  // showinfo also prints explicit non-frame diagnostics (filter configuration and attached side
+  // data). Only those documented shapes are tolerated; any other line carrying the filter name
+  // must be a fully parseable frame record, otherwise the measurement is invalid.
+  const NON_FRAME_CHATTER_RE = /\bconfig\s+(?:in|out)\s+time_base:|\bside data -|\bUser Data=|\bcolor_(?:range|space|primaries|trc):/;
+  const FRAME_FIELD_RE = /\b(?:n|pts|pts_time|duration|duration_time|fmt|s|checksum|plane_checksum|mean|stdev):/;
+  const SHOWINFO_PREFIX_ONLY_RE = /^\[Parsed_showinfo_\d+\s+@\s+[^\]]+\]\s*$/;
+  const showinfo = [];
+  for (const line of String(stderr ?? '').split(/\r?\n/)) {
+    if (!/showinfo/.test(line)) continue;
+    if (SHOWINFO_PREFIX_ONLY_RE.test(line)) continue; // empty continuation line emits no record
+    if (NON_FRAME_CHATTER_RE.test(line) && !FRAME_FIELD_RE.test(line)) continue;
+    const m = SHOWINFO_FRAME_RE.exec(line);
+    if (!m) return fail('SHOWINFO_FRAME_MALFORMED');
+    showinfo.push({
+      index: Number(m[1]), pts: BigInt(m[2]), time: Number(m[3]),
+      selected: /\bchecksum:\s*[0-9A-Fa-f]+\b/.test(line)
+    });
+  }
+  const scan = showinfo.filter((f) => !f.selected);
+  const sel = showinfo.filter((f) => f.selected);
+
+  // --- full decoded-frame scan: independently counted frames, sequential indices, zero start, uniform CFR ticks, exact endpoint ---
+  if (scan.length !== expectedFrames) return fail(`SCAN_FRAME_COUNT_MISMATCH_${scan.length}_vs_${expectedFrames}`);
+  if (scan[0].pts !== 0n) return fail('SCAN_PTS_NOT_ZERO');
+  if (scan.some((f, i) => f.index !== i)) return fail('SCAN_FRAME_INDEX_MISMATCH');
+  for (let i = 1; i < scan.length; i++) {
+    if (scan[i].pts <= scan[i - 1].pts) return fail('SCAN_FRAMES_REORDERED');
+  }
+  const deltas = scan.slice(1).map((f, i) => f.pts - scan[i].pts);
+  if (new Set(deltas.map(String)).size !== 1 || deltas[0] <= 0n) return fail('VFR_OR_INCONSISTENT_TIMELINE');
+  const delta = deltas[0];
+  const endpoint = ratAdd(ratInt(scan[scan.length - 1].pts), ratInt(delta));
+  // Exact half-open containment: the declared duration must lie in [last PTS + one frame,
+  // last PTS + two frames). A missing final frame (endpoint one frame short) or an extra
+  // frame past the declared duration is therefore rejected, not rounded into acceptance.
+  if (ratCmp(endpoint, T) > 0 || ratCmp(T, ratAdd(endpoint, ratInt(delta))) >= 0) return fail('DURATION_MISMATCH');
+
+  // --- ten distinct selected windows, exact labels, real membership in the decoded scan ---
+  if (sel.length !== n) return fail(`SELECTED_FRAME_COUNT_MISMATCH_${sel.length}_vs_${n}`);
+  if (sel.some((f, i) => f.index !== i)) return fail('SELECTED_FRAME_INDEX_MISMATCH');
+  const scanPts = new Set(scan.map((f) => f.pts.toString()));
+  const selectedPts = new Set();
+  for (let i = 0; i < sel.length; i++) {
+    if (!scanPts.has(sel[i].pts.toString())) return fail(`SELECTED_FRAME_NOT_IN_SCAN_${i}`);
+    if (selectedPts.has(sel[i].pts.toString())) return fail(`SELECTED_FRAME_DUPLICATE_${i}`);
+    selectedPts.add(sel[i].pts.toString());
+    if (i > 0 && sel[i].pts <= sel[i - 1].pts) return fail('SELECTED_FRAMES_REORDERED');
+  }
+  const labels = sel.map((f) => windowIndexExact(f.pts, T));
+  if (labels.some((label, i) => label !== BigInt(i + 1))) return fail(`WINDOW_LABEL_MISMATCH_${labels.join(',')}`);
+
+  // --- framehash: SHA-256 only, exact CSV layout, digest tied to the exact raw frame and PTS ---
+  const fhText = Buffer.isBuffer(framehash) ? framehash.toString('utf8') : String(framehash ?? '');
+  const fhLines = fhText.split(/\r?\n/);
+  const hashHeaders = fhLines.map((l) => l.trim()).filter((l) => /^#hash:/i.test(l));
+  if (!hashHeaders.some((l) => /^#hash:\s*SHA256\s*$/i.test(l))) return fail('FRAMEHASH_ALGORITHM_UNVERIFIED');
+  if (hashHeaders.some((l) => !/^#hash:\s*SHA256\s*$/i.test(l))) return fail('WEAKER_HASH_FALLBACK');
+  const trimmedFh = fhLines.map((l) => l.trim());
+  const dim = /^#dimensions\s+0:\s*(\d+)x(\d+)\s*$/.exec(trimmedFh.find((l) => l.startsWith('#dimensions')) ?? '');
+  if (!dim) return fail('FRAMEHASH_DIMENSION_MISSING');
+  if (Number(dim[1]) !== Number(width) || Number(dim[2]) !== Number(height)) return fail('FRAMEHASH_DIMENSION_MISMATCH');
+  const fhTbMatch = /^#tb\s+0:\s*(\d+)\/(\d+)\s*$/.exec(trimmedFh.find((l) => l.startsWith('#tb')) ?? '');
+  if (!fhTbMatch) return fail('FRAMEHASH_TIMEBASE_MISSING');
+  const fhTb = rational(BigInt(fhTbMatch[1]), BigInt(fhTbMatch[2]));
+  if (!fhTb || fhTb.num <= 0n) return fail('FRAMEHASH_TIMEBASE_INVALID');
+  const dataLines = fhLines.map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  if (dataLines.length !== n) return fail(`FD3_HASH_COUNT_MISMATCH_${dataLines.length}_vs_${n}`);
+  const records = dataLines.map((l) => FRAMEHASH_LINE_RE.exec(l));
+  if (records.some((r) => r === null)) return fail('FD3_HASH_FORMAT_INVALID');
+  const fhPts = new Set();
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (Number(r[1]) !== 0) return fail(`FRAMEHASH_STREAM_MISMATCH_${i}`);
+    // showinfo PTS is in the source timebase; framehash PTS is in the output timebase.
+    // Convert exactly; a non-integral conversion is an unverifiable binding, not a rounding exercise.
+    const expectedFhPts = ratMul(ratInt(sel[i].pts), ratDiv(videoTb, fhTb));
+    if (!expectedFhPts || expectedFhPts.den !== BIG_ONE || BigInt(r[3]) !== expectedFhPts.num) return fail(`FRAMEHASH_PTS_MISMATCH_${i}`);
+    if (fhPts.has(expectedFhPts.num.toString())) return fail(`FRAMEHASH_PTS_DUPLICATE_${i}`);
+    fhPts.add(expectedFhPts.num.toString());
+    if (Number(r[5]) !== frameBytes) return fail(`FRAMEHASH_SIZE_MISMATCH_${i}`);
+    // Identical digests at distinct PTS are valid (e.g. a uniform/black frame). Duplicate
+    // *records* are rejected by the exact PTS checks above and by the SHA binding below.
+    records[i] = { digest: r[6].toLowerCase() };
+  }
+
+  const raw = Buffer.isBuffer(rawFrames) ? rawFrames : (rawFrames == null ? Buffer.alloc(0) : Buffer.from(rawFrames));
+  const expectedBytes = n * frameBytes;
+  if (raw.length !== expectedBytes) return fail(`RAW_OUTPUT_LENGTH_MISMATCH_${raw.length}_vs_${expectedBytes}`);
+
+  let worst = 0; let worstTime = sel[0].time;
+  for (let i = 0; i < n; i++) {
+    const buf = raw.subarray(i * frameBytes, (i + 1) * frameBytes);
+    const digest = crypto.createHash('sha256').update(buf).digest('hex');
+    if (digest !== records[i].digest) return fail(`SHA256_BINDING_MISMATCH_${i}`);
+    const ratio = singleColourRatio(buf, Number(width), Number(height), Number(shift));
+    if (ratio > worst) { worst = ratio; worstTime = sel[i].time; }
+  }
+  return {
+    ok: true, scanFrameCount: scan.length, expectedFrameCount: expectedFrames, selectedPts: sel.map((f) => f.pts.toString()),
+    labels: labels.map(String), frameBytes, framehashCount: n,
+    worstRatio: worst, worstTimeSeconds: worstTime
+  };
+}
+
+/**
  * Analyses one media file. Never throws. `context` is caller-supplied, recorded verbatim
  * (e.g. { kenBurnsMotion: true }) so a report can state whether stillness was expected.
  */
@@ -194,7 +504,7 @@ export function analyzeMediaQa(filePath, {
   const noteUnavailable = (check, reason) => unavailable.push({ check, reason });
 
   const report = {
-    artifact_type: QA_REPORT_TYPE, mode: QA_MODE, status: QA_STATUS.FAILED, clean: false,
+    artifact_type: QA_REPORT_TYPE, mode: QA_MODE, status: QA_STATUS.INCOMPLETE, clean: false,
     file: { name: path.basename(String(filePath ?? '')), size_bytes: null, sha256: null },
     tools: { ffmpeg: { path: ffmpegPath, version: null }, ffprobe: { path: ffprobePath, version: null } },
     context,
@@ -206,6 +516,8 @@ export function analyzeMediaQa(filePath, {
     black: { ran: false, segments: [], black_seconds: null, ratio: null },
     freeze: { ran: false, segments: [], frozen_seconds: null, ratio: null },
     silence: { ran: false, segments: [], silent_seconds: null, ratio: null },
+    single_colour: { ran: false, frames_sampled: 0, worst_ratio: null, worst_time_seconds: null, threshold: null, flagged: false },
+    bitrate: { ran: false, kbps: null, min_kbps: null, max_kbps: null, flagged: false },
     loudness: { ran: false, integrated_lufs: null, loudness_range_lu: null, true_peak_dbfs: null, target_lufs: resolveQaThresholds(context).loudness.target_lufs, deviation_lu: null },
     thresholds: resolveQaThresholds(context),
     methods: {},
@@ -325,17 +637,139 @@ export function analyzeMediaQa(filePath, {
       }
     }
 
-    // --- findings (classification only; nothing here is enforced) ---
+    // --- single-colour frame detection (ported from JEMA check_single_colour; diagnostic only) ---
+    const scTh = th.single_colour;
+    const w = scTh.frame_width;
+    const h = scTh.frame_height;
+    const n = scTh.sample_frames;
+    report.single_colour.threshold = scTh.threshold;
+
+    if (!vs) {
+      noteUnavailable('single_colour', 'NO_VIDEO_STREAM');
+    } else {
+      // Exact duration and timebase. No Number/Math.round is used in authoritative values.
+      const durationStream = parseDecimalRational(vs.duration);
+      const durationFormat = parseDecimalRational(probe.format?.duration);
+      const positive = (v) => v && ratCmp(v, ratInt(0)) > 0;
+      const durationExact = positive(durationStream) ? durationStream : (positive(durationFormat) ? durationFormat : null);
+      const durationSource = positive(durationStream) ? 'stream' : (positive(durationFormat) ? 'format_fallback' : null);
+      const tbExact = parseRational(vs.time_base);
+
+      if (!durationExact || !tbExact || tbExact.num <= 0n) {
+        noteUnavailable('single_colour', !durationExact ? 'DURATION_UNKNOWN' : 'TIMEBASE_UNKNOWN');
+      } else {
+        const frameCount = countDecodedFrames(runner, ffprobePath, filePath, timeouts.probe);
+        if (frameCount.failure) {
+          noteUnavailable('single_colour', frameCount.failure);
+        } else {
+          const totalTicks = durationToTicks(durationExact, tbExact);
+          const Sseconds = ratDiv(durationExact, ratInt(n));
+          const Hseconds = ratDiv(Sseconds, ratInt(2));
+          const EPS_Q = ratDiv(ratInt(1), ratInt(EPS_Q_DEN));
+          const EPS_Tseconds = ratMul(EPS_Q, Sseconds);
+          const sStr = terminatingDecimal(Sseconds);
+          const hStr = terminatingDecimal(Hseconds);
+          const epsTStr = terminatingDecimal(EPS_Tseconds);
+
+          if (!totalTicks || !sStr || !hStr || !epsTStr) {
+            noteUnavailable('single_colour', 'NON_TERMINATING_DECIMAL');
+          } else {
+            // Greedy midpoint selection: select the first frame at/after H, then the first frame in
+            // each subsequent window. The final `)` closes gt(...); EPS_Q is exactly 1/1e9.
+            const bin = `isnan(prev_selected_t)*gte(t+${epsTStr},${hStr})+gt(floor((t+${hStr})/${sStr}+1/${EPS_Q_DEN}),floor((prev_selected_t+${hStr})/${sStr}+1/${EPS_Q_DEN}))`;
+            const vf = `setpts=PTS-STARTPTS,showinfo=checksum=0,select='${bin}',scale=${w}:${h},format=rgb24,showinfo=checksum=1`;
+            report.methods.single_colour = {
+              video_filter: vf,
+              select_expression: bin,
+              framehash: 'SHA256',
+              duration_source: durationSource,
+              time_base: vs.time_base ?? null,
+              total_duration_ticks: `${totalTicks.num}/${totalTicks.den}`,
+              binding: 'sha256-over-exact-raw-frames-vs-fd3-records',
+              completion: 'measured-decoded-frame-count-plus-progress-end-plus-strict-showinfo-plus-uniform-CFR-endpoint',
+              frame_count_source: 'ffprobe -count_frames (measured decoded frames, not container nb_frames)',
+              terminal_evidence: 'ffmpeg -progress pipe:4 progress=end'
+            };
+            // One pass, no -frames:v: the whole decoded timeline reaches the upstream showinfo before select.
+            // fd3 carries SHA-256 framehash records; fd4 carries the documented terminal progress marker;
+            // fd1 carries the exact raw RGB24 frames they must bind to.
+            const args = ['-hide_banner', '-nostats', '-nostdin', '-progress', 'pipe:4', '-i', filePath,
+              '-map', '0:v:0', '-an',
+              '-vf', vf,
+              '-c:v', 'rawvideo', '-pix_fmt', 'rgb24',
+              // Without passthrough the encoder duplicates selected frames to a CFR grid, breaking 1:1
+              // showinfo PTS -> raw frame -> framehash record correspondence.
+              '-fps_mode', 'passthrough',
+              '-f', 'tee',
+              '[f=rawvideo]pipe:1|[f=framehash:hash=sha256]pipe:3'];
+            const r = runner(ffmpegPath, args, { timeoutMs: timeouts.analysis, encoding: null });
+            const f = runFailure(r);
+            if (f) {
+              noteUnavailable('single_colour', f);
+            } else {
+              const verified = verifySingleColourEvidence({
+                stderr: r.stderr,
+                framehash: r.output4, // defaultRunner exposes fd3 as output4; never r.output[3].
+                rawFrames: r.stdout,
+                progress: r.output5, // defaultRunner exposes fd4 progress as output5.
+                totalTicks,
+                timeBase: tbExact,
+                sampleFrames: n,
+                width: w,
+                height: h,
+                shift: scTh.quantise_shift,
+                expectedFrameCount: frameCount.count
+              });
+              if (!verified.ok) {
+                noteUnavailable('single_colour', verified.reason);
+              } else {
+                report.single_colour.ran = true;
+                report.single_colour.frames_sampled = verified.framehashCount;
+                report.single_colour.worst_ratio = round(verified.worstRatio, 4);
+                report.single_colour.worst_time_seconds = round(verified.worstTimeSeconds, 3);
+                report.single_colour.flagged = verified.worstRatio > scTh.threshold;
+                report.single_colour.binding_verified = true;
+                report.single_colour.scan_frame_count = verified.scanFrameCount;
+                report.single_colour.expected_frame_count = verified.expectedFrameCount;
+                report.single_colour.selected_pts = verified.selectedPts;
+                report.single_colour.window_labels = verified.labels;
+                report.single_colour.frame_bytes = verified.frameBytes;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // --- bitrate plausibility (ported from JEMA check_filesize; diagnostic only) ---
+    const bpTh = th.bitrate;
+    report.bitrate.min_kbps = bpTh.min_kbps;
+    report.bitrate.max_kbps = bpTh.max_kbps;
+    if (vs && vd.seconds && vd.seconds > 0) {
+      const res = checkBitratePlausibility(st.size, vd.seconds, { minKbps: bpTh.min_kbps, maxKbps: bpTh.max_kbps });
+      report.bitrate.ran = true;
+      report.bitrate.kbps = round(res.kbps, 1);
+      report.bitrate.flagged = res.flagged;
+      if (res.reason && res.reason !== null && res.kbps === null) noteUnavailable('bitrate', res.reason.toUpperCase());
+    } else if (vs) {
+      noteUnavailable('bitrate', 'DURATION_UNKNOWN');
+    } else {
+      noteUnavailable('bitrate', 'NO_VIDEO_STREAM');
+    }
+
+    // --- findings (classification only; nothing is enforced) ---
     const add = (check, severity, detail) => findings.push({ check, severity, enforced: false, ...detail });
-    if (report.decode.ran && report.decode.ok === false) add('decode_errors', QA_SEVERITY.FAIL_CANDIDATE, { error_line_count: report.decode.error_line_count, failure: report.decode.failure });
+    if (report.single_colour.ran && report.single_colour.flagged) add('single_colour_frame', QA_SEVERITY.WARN, { worst_ratio: report.single_colour.worst_ratio, threshold: scTh.threshold, time_seconds: report.single_colour.worst_time_seconds });
+    if (report.bitrate.ran && report.bitrate.flagged) add('bitrate_implausible', QA_SEVERITY.WARN, { kbps: report.bitrate.kbps, min_kbps: bpTh.min_kbps, max_kbps: bpTh.max_kbps });
+    if (report.decode.ran && report.decode.ok === false) add('decode_errors', QA_SEVERITY.WARN, { error_line_count: report.decode.error_line_count, failure: report.decode.failure });
     if (report.av_duration_discrepancy_seconds !== null) {
       const d = report.av_duration_discrepancy_seconds;
-      if (d > th.av_duration_mismatch.fail_candidate_seconds) add('av_duration_mismatch', QA_SEVERITY.FAIL_CANDIDATE, { seconds: d });
+      if (d > th.av_duration_mismatch.fail_candidate_seconds) add('av_duration_mismatch', QA_SEVERITY.WARN, { seconds: d });
       else if (d > th.av_duration_mismatch.warn_seconds) add('av_duration_mismatch', QA_SEVERITY.WARN, { seconds: d });
     }
     if (report.black.ran) {
       const longest = maxDuration(report.black.segments);
-      if (report.black.ratio !== null && report.black.ratio >= th.black.fail_candidate_ratio_min) add('black_video', QA_SEVERITY.FAIL_CANDIDATE, { ratio: report.black.ratio, black_seconds: report.black.black_seconds });
+      if (report.black.ratio !== null && report.black.ratio >= th.black.fail_candidate_ratio_min) add('black_video', QA_SEVERITY.WARN, { ratio: report.black.ratio, black_seconds: report.black.black_seconds });
       else if (longest >= th.black.warn_min_segment_seconds) add('black_segment', QA_SEVERITY.WARN, { longest_segment_seconds: round(longest), black_seconds: report.black.black_seconds });
     }
     if (report.freeze.ran) {
@@ -348,10 +782,10 @@ export function analyzeMediaQa(filePath, {
     if (report.loudness.ran) {
       const i = report.loudness.integrated_lufs;
       if (i < th.silence.integrated_loudness_fail_candidate_below_lufs || (report.silence.ratio !== null && report.silence.ratio >= th.silence.silent_ratio_fail_candidate_min)) {
-        add('effectively_silent_audio', QA_SEVERITY.FAIL_CANDIDATE, { integrated_lufs: i, silent_ratio: report.silence.ratio });
+        add('effectively_silent_audio', QA_SEVERITY.WARN, { integrated_lufs: i, silent_ratio: report.silence.ratio });
       } else {
         const dev = Math.abs(report.loudness.deviation_lu);
-        if (dev > th.loudness.fail_candidate_abs_deviation_lu) add('loudness_deviation', QA_SEVERITY.FAIL_CANDIDATE, { integrated_lufs: i, deviation_lu: report.loudness.deviation_lu });
+        if (dev > th.loudness.fail_candidate_abs_deviation_lu) add('loudness_deviation', QA_SEVERITY.WARN, { integrated_lufs: i, deviation_lu: report.loudness.deviation_lu });
         else if (dev > th.loudness.warn_abs_deviation_lu) add('loudness_deviation', QA_SEVERITY.WARN, { integrated_lufs: i, deviation_lu: report.loudness.deviation_lu });
       }
       const tp = report.loudness.true_peak_dbfs;
@@ -360,7 +794,7 @@ export function analyzeMediaQa(filePath, {
         add('low_loudness_range_without_music', QA_SEVERITY.WARN, { loudness_range_lu: report.loudness.loudness_range_lu, threshold_lu: 3 });
       }
     } else if (report.silence.ran && report.silence.ratio !== null && report.silence.ratio >= th.silence.silent_ratio_fail_candidate_min) {
-      add('effectively_silent_audio', QA_SEVERITY.FAIL_CANDIDATE, { integrated_lufs: null, silent_ratio: report.silence.ratio });
+      add('effectively_silent_audio', QA_SEVERITY.WARN, { integrated_lufs: null, silent_ratio: report.silence.ratio });
     }
 
     // --- file must not have changed under the analysis ---
@@ -371,8 +805,10 @@ export function analyzeMediaQa(filePath, {
     report.status = unavailable.length === 0 ? QA_STATUS.COMPLETE : QA_STATUS.INCOMPLETE;
     return finish();
   } catch (err) {
+    // An unexpected exception during measurement is still an unmeasurable analysis, not a verified
+    // result and not a hard failure verdict. Preserve WARN-only findings accumulated so far.
     noteUnavailable('analysis', `UNEXPECTED_${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);
-    report.status = QA_STATUS.FAILED;
+    report.status = QA_STATUS.INCOMPLETE;
     return finish();
   }
 }

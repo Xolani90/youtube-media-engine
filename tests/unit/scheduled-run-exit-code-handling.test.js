@@ -13,11 +13,10 @@ import path from 'node:path';
 // exiting) ever getting a chance to run. This guards against that
 // regression: the entrypoint step must disable errexit around the node
 // invocation, capture the exit code immediately, restore errexit, and
-// defer the real pass/fail decision to a later step that runs after the
-// diagnostic step -- so persistence/diagnostics always get a chance to run
-// regardless of the application's exit code, while a genuine non-zero exit
-// (anything other than the ADR-0024 refusal code, 3) still ultimately
-// fails the job.
+// defer the real pass/fail decision to a final reporting step. Persistence is
+// NOT bypassed by always(): it needs positive evidence (exit 0 and a verified
+// COMPLETED run). Every non-zero exit, INCLUDING the ADR-0024 refusal (3), and
+// an empty code (killed / timed-out / cancelled step) fails the job.
 
 const workflowPath = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -79,46 +78,70 @@ test('entrypoint step exposes the captured exit code as a step output instead of
   );
 });
 
-test('exit code 3 (ADR-0024 refusal) is still recognized as expected, not a failure', () => {
+test('exit code 3 (ADR-0024 refusal) is still recognized by the entrypoint step, but reported as an error, not as expected', () => {
   const entrypoint = stepBlock('Run autonomous entrypoint (SIMULATION)');
   assert.match(
     entrypoint,
     /\[\s*"\$code"\s*-eq\s*3\s*\]/,
-    'exit code 3 (REFUSED_EXIT_CODE) must still be checked and treated as expected'
+    'exit code 3 (REFUSED_EXIT_CODE) must still be checked'
   );
+  assert.match(entrypoint, /::error::Invocation refused/, 'a refusal is annotated as an error');
+  assert.doesNotMatch(entrypoint, /Treating as expected, not a failure/, 'refusal must no longer be presented as a non-failure');
 });
 
-test('diagnostic step runs unconditionally after the entrypoint step, before the final status is reported', () => {
+test('entrypoint step removes any old result file and records the UTC start time before node runs', () => {
+  const script = stepBlock('Run autonomous entrypoint (SIMULATION)');
+  const body = script.slice(script.lastIndexOf('run:'));
+  const rm = body.indexOf('rm -f');
+  const assign = body.search(/started_at="\$\(date -u\b[^)]*\)"/);
+  const truncate = body.indexOf('started_at="${started_at:0:23}Z"');
+  const output = body.search(/echo\s+"started_at=\$started_at"\s*>>\s*"\$GITHUB_OUTPUT"/);
+  const nodeCall = body.indexOf('node src/index.js');
+  assert.ok(rm !== -1, 'the stale result file is removed with rm -f');
+  assert.notEqual(assign, -1, 'started_at is assigned with date -u');
+  assert.notEqual(truncate, -1, 'the timestamp is truncated with ${started_at:0:23}Z');
+  assert.notEqual(output, -1, 'the truncated timestamp is written to $GITHUB_OUTPUT');
+  assert.notEqual(nodeCall, -1, 'node src/index.js is present');
+  assert.ok(rm < assign && assign < truncate && truncate < output && output < nodeCall, 'order: rm -f, generate, truncate, write output, then node src/index.js');
+  assert.match(body, /AME_RUN_RESULT_FILE:\?/, 'a missing result path fails the step instead of being ignored');
+});
+
+test('the result path is unique per run id and attempt and defined before the entrypoint step', () => {
+  const prep = stepBlock('Prepare run-completion evidence path');
+  assert.match(prep, /ame-run-result-\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}\.json/);
+  assert.match(prep, /RUNNER_TEMP/);
+  assert.ok(yaml.indexOf('- name: Prepare run-completion evidence path') < yaml.indexOf('- name: Run autonomous entrypoint (SIMULATION)'));
+});
+
+test('diagnostic step runs AFTER the cache save, under !cancelled(), and its failures are not hidden', () => {
   const entrypointIndex = yaml.indexOf('- name: Run autonomous entrypoint (SIMULATION)');
+  const saveIndex = yaml.indexOf('- name: Save run-state cache (SQLite + generated media)');
   const diagnosticIndex = yaml.indexOf('- name: Research source-level diagnostic');
   const reportIndex = yaml.indexOf('- name: Report application exit status');
 
   assert.notEqual(diagnosticIndex, -1, 'workflow must still run the research source-level diagnostic step');
-  assert.notEqual(reportIndex, -1, 'workflow must have a final step that reports the application exit status');
-
-  assert.ok(entrypointIndex < diagnosticIndex, 'diagnostic step must come after the entrypoint step');
-  assert.ok(diagnosticIndex < reportIndex, 'final status report must come after the diagnostic step, not before it');
+  assert.ok(entrypointIndex < saveIndex && saveIndex < diagnosticIndex, 'diagnostic comes after the save sequence');
+  assert.ok(diagnosticIndex < reportIndex, 'final status report must come after the diagnostic step');
 
   const diagnosticBlock = stepBlock('Research source-level diagnostic');
-  assert.doesNotMatch(
-    diagnosticBlock,
-    /\bif:\s*/,
-    'diagnostic step should run under its normal (default) condition, since the entrypoint step no longer fails on its own'
-  );
+  assert.match(diagnosticBlock, /\n {8}if:\s*\$\{\{\s*!cancelled\(\)\s*\}\}/, 'runs on failed runs, not after cancellation');
+  assert.doesNotMatch(diagnosticBlock, /continue-on-error/, 'diagnostic failures must stay visible');
+  assert.doesNotMatch(diagnosticBlock, /always\(\)/);
 });
 
-test('final status step runs with if: always() and re-emits any genuine non-zero exit code', () => {
+test('final status step is the only always() step and fails on code 3, empty and every non-zero code', () => {
   const reportBlock = stepBlock('Report application exit status');
 
   assert.match(reportBlock, /if:\s*always\(\)/, 'final report step must run even if an earlier step failed');
-  assert.match(
-    reportBlock,
-    /steps\.run_app\.outputs\.code/,
-    'final report step must read the exit code captured by the entrypoint step'
-  );
+  assert.match(reportBlock, /steps\.run_app\.outputs\.code/, 'final report step must read the exit code captured by the entrypoint step');
+  assert.match(reportBlock, /steps\.sqlite_cache_save\.outcome/, 'a green job requires the verified save to have succeeded');
 
-  // Success (0) and the ADR-0024 refusal (3) must not fail the job...
-  assert.match(reportBlock, /-eq\s*0.*-eq\s*3|eq\s*3.*eq\s*0/s, 'codes 0 and 3 must both be treated as success in the final step');
-  // ...but any other non-zero code must still be re-emitted, not swallowed.
-  assert.match(reportBlock, /exit\s+"\$code"/, 'final step must exit with the real application code for genuine failures');
+  assert.match(reportBlock, /\[ -z "\$code" \]/, 'an empty code is handled explicitly');
+  assert.match(reportBlock, /exit 3/, 'a refusal exits with 3');
+  assert.match(reportBlock, /exit\s+"\$code"/, 'any other non-zero code is re-emitted');
+  assert.doesNotMatch(reportBlock, /-eq\s*0\s*\]\s*\|\|\s*\[[^\n]*-eq\s*3/, 'codes 0 and 3 must NOT be treated as one success branch');
+
+  const alwaysSteps = [...yaml.matchAll(/- name: ([^\n]+)\n(?:(?: {8}#[^\n]*\n)*) {8}(?:id: [^\n]+\n(?: {8}#[^\n]*\n)*)? {0,8}if: ([^\n]+)/g)]
+    .filter((m) => /always\(\)/.test(m[2])).map((m) => m[1]);
+  assert.deepEqual(alwaysSteps, ['Report application exit status'], 'only the reporting step may use always()');
 });

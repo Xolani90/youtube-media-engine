@@ -109,7 +109,9 @@ export function runRightsVerification({ storage, contentBriefId, runId = null })
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.NO_ELIGIBLE_ASSETS, reason: 'all_assets_already_decided_or_disputed'
     }, nowISO);
-    return { outcome: OUTCOME.NO_ELIGIBLE_ASSETS, results: [] };
+    // Idempotent no-op: every attached asset is already VERIFIED. Anything else (DISPUTED, NOT_VERIFIED, unreadable status) stays NO_ELIGIBLE_ASSETS.
+    const allVerified = allAssets.every((a) => (a.verification_status ?? a.verificationStatus) === 'VERIFIED');
+    return { outcome: allVerified ? OUTCOME.ALREADY_VERIFIED : OUTCOME.NO_ELIGIBLE_ASSETS, results: [] };
   }
 
   const results = [];

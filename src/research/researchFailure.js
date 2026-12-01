@@ -44,7 +44,10 @@ export function classifyFailureDetail(detail) {
     if (TRANSIENT_STATUSES.has(d.status)) return RESEARCH_FAILURE_NATURE.TRANSIENT;
     return RESEARCH_FAILURE_NATURE.UNCLASSIFIED;
   }
-  if (d.name === 'AbortError' || d.name === 'TimeoutError') return RESEARCH_FAILURE_NATURE.TRANSIENT;
+  // A request timeout is transient. A bare AbortError is a cancellation (the Gemini adapter's own timeout now
+  // aborts with a named TimeoutError reason, so the two are distinguishable) and fails closed.
+  if (d.name === 'TimeoutError') return RESEARCH_FAILURE_NATURE.TRANSIENT;
+  if (d.name === 'AbortError') return RESEARCH_FAILURE_NATURE.UNCLASSIFIED;
   const net = d.code ?? d.causeCode ?? d.cause?.code;
   if (typeof net === 'string' && NETWORK_CODE.test(net)) return RESEARCH_FAILURE_NATURE.TRANSIENT;
   if (typeof d.causeCode === 'string' && NETWORK_CODE.test(d.causeCode)) return RESEARCH_FAILURE_NATURE.TRANSIENT;
@@ -122,9 +125,29 @@ export class ResearchAttemptFailure extends Error {
   }
 }
 
+/**
+ * Short machine-readable basis for ONE failure detail. Priority:
+ *   1 valid HTTP status (integer 100-599; any other integer is not a status and falls through)  2 string code  3 string causeCode  4 string cause.code
+ *   5 specific error name (a generic "Error" never hides a structured code)
+ *   6 numeric code / causeCode / cause.code (last-resort diagnostic: DOMException codes 20/23 are only a fallback)
+ *   7 generic name "Error" (existing output), else "unknown".
+ * Never reads message text. Safe for null / non-object details.
+ */
+function detailTag(d) {
+  if (d === null || typeof d !== 'object') return 'unknown';
+  const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const name = str(d.name);
+  return (Number.isInteger(d.status) && d.status >= 100 && d.status <= 599 ? d.status : null)
+    ?? str(d.code) ?? str(d.causeCode) ?? str(d.cause?.code)
+    ?? (name !== null && name !== 'Error' ? name : null)
+    ?? num(d.code) ?? num(d.causeCode) ?? num(d.cause?.code)
+    ?? name ?? 'unknown';
+}
+
 /** Short machine-readable basis for a failed attempt (no message text). */
 export function failureBasis(err, prefix) {
   const details = Array.isArray(err?.failures) && err.failures.length > 0 ? err.failures : [err ?? {}];
-  const tags = details.map((d) => d?.status ?? d?.code ?? d?.causeCode ?? d?.cause?.code ?? d?.name ?? 'unknown');
+  const tags = details.map(detailTag);
   return `${prefix}:${[...new Set(tags.map(String))].join(',')}`.slice(0, 120);
 }

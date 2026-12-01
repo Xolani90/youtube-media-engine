@@ -3,5 +3,9 @@
   "generation": {
     "max_attempts": 3
   },
-  "allow_call_to_action": false
+  "allow_call_to_action": false,
+  "verbatim_reuse": {
+    "min_run_words": 8,
+    "max_copied_ratio": 0.25
+  }
 }

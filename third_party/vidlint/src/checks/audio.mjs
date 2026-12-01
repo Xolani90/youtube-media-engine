@@ -9,6 +9,7 @@
 
 import { runAudioFilter } from "../ffmpeg.mjs";
 import { defect, formatDuration, formatTime } from "../defects.mjs";
+import { VidlintError } from "../errors.mjs";
 import { buildSpeechIntervals } from "./avsync.mjs";
 
 /**
@@ -88,10 +89,11 @@ export function parseEbur128Output(stderr) {
  * @param {string} o.input
  * @param {any} o.config
  * @param {import('../probe.mjs').MediaInfo} o.meta
- * @param {AbortSignal} [o.signal]
+ * @param {Function} [o.runner] test seam; defaults to the real ffmpeg runner
+ * @param {number} [o.timeoutMs] optional per-analysis timeout
  * @returns {Promise<{defects:any[], metrics:any, speechIntervals:import('./avsync.mjs').Interval[]|null}>}
  */
-export async function analyzeAudio({ input, config, meta }) {
+export async function analyzeAudio({ input, config, meta, runner, timeoutMs }) {
   const defects = [];
 
   if (!meta.audio) {
@@ -115,9 +117,32 @@ export async function analyzeAudio({ input, config, meta }) {
   const stderr = await runAudioFilter(
     input,
     `silencedetect=noise=${config.audioSilenceThresholdDb}dB:d=${config.audioSilenceMinSeconds},ebur128=peak=true`,
+    { runner, timeoutMs },
   );
-  const silenceIntervals = parseSilenceOutput(stderr, meta.duration);
+
+  // A zero exit is not enough: if ffmpeg was killed, misconfigured or produced
+  // no summary, the audio result is unknown. Required analysis must fail closed
+  // rather than silently reporting "no defects".
   const loudness = parseEbur128Output(stderr);
+
+  // Scope the completeness check to the summary itself. Upstream's parser falls
+  // back to the whole stderr when a summary has no parseable values, which
+  // could otherwise let a truncated Summary header pass using an early
+  // progress-line `I:` value. Only a final summary value is authoritative.
+  const summaryAt = stderr.lastIndexOf("Summary:");
+  const summary = summaryAt >= 0 ? stderr.slice(summaryAt) : "";
+  const summaryI = /\bI:\s*(-?[\d.]+)\s*LUFS/i.exec(summary);
+  const summaryPeak = /\bPeak:\s*(-?[\d.]+)\s*dBFS/i.exec(summary);
+  const usable = (m) => m !== null && Number.isFinite(Number(m[1]));
+  if (!usable(summaryI) && !usable(summaryPeak)) {
+    throw new VidlintError(
+      `ffmpeg audio analysis of \`${input}\` produced no usable ebur128 summary.\n${stderr.trim().slice(-2000)}`,
+      "FFMPEG_FAILED",
+      { hint: "The audio result is unknown; treat the render as unverified rather than passing it." },
+    );
+  }
+
+  const silenceIntervals = parseSilenceOutput(stderr, meta.duration);
 
   // ---- silence ------------------------------------------------------------
   if (meta.duration && silenceIntervals.length > 0) {

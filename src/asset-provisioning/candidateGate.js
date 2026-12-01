@@ -22,7 +22,11 @@
  *  3. no_tag_overlap_with_scene    - it has tags, and none shares a word with the query or the
  *     scene narration. (Weak by design: the provider already matched the query; this only removes
  *     hits that matched on something other than their subject.)
- * A hit with no tags passes rules 2-3 (nothing to judge) and is therefore not silently dropped.
+ *  4. no_tag_overlap_with_scene_intent - only when the caller passes the scene's intent vocabulary
+ *     (planScenes().intent): it shares no non-generic word with it. The intent comes from the scene
+ *     narration, the brief's visual terms and the subject concepts named, never from the query, so a
+ *     wrong query cannot vouch for its own hits.
+ * A hit with no tags passes rules 2-4 (nothing to judge) and is therefore not silently dropped.
  */
 import { tokens } from './scenePlan.js';
 
@@ -175,10 +179,13 @@ export function parseTags(tags) {
 }
 
 /**
- * @param {{sceneText?: string, query?: string, excludeOrigins?: Iterable<string>}} ctx
+ * @param {{sceneText?: string, query?: string, intent?: string[]|null, excludeOrigins?: Iterable<string>}} ctx
+ *   intent: the scene's intent vocabulary from planScenes() (stemmed tokens; never derived from the query).
+ *   When given, rule 4 applies.
  * @returns {(hit: {id?: any, pageURL?: string|null, tags?: string|string[]}) => {accept: boolean, reason: string|null}}
  */
-export function buildHitScreen({ sceneText = '', query = '', excludeOrigins = [] } = {}) {
+export function buildHitScreen({ sceneText = '', query = '', intent = null, excludeOrigins = [] } = {}) {
+  const intentSet = Array.isArray(intent) && intent.length ? new Set(intent) : null;
   const exclude = new Set(excludeOrigins);
   const context = new Set([...tokens(sceneText), ...tokens(query)]);
   const queryTokenSet = new Set(tokens(query));
@@ -212,6 +219,12 @@ export function buildHitScreen({ sceneText = '', query = '', excludeOrigins = []
       // the hit must share one; with no query the scene text is the only evidence there is.
       const required = queryTokenSet.size > 0 ? queryTokenSet : context;
       if (![...required].some((w) => tagTokens.has(w))) return { accept: false, reason: 'no_tag_overlap_with_scene' };
+      // Rule 4: matching the query is not enough, because the query can itself be wrong ("barrier" once became
+      // "busy business owner desk"). The hit must also share a word with what the scene is about. The intent
+      // vocabulary already leaves out generic stock-photo words when the topic is not business (planScenes).
+      if (intentSet && ![...tagTokens].some((w) => intentSet.has(w))) {
+        return { accept: false, reason: 'no_tag_overlap_with_scene_intent' };
+      }
     }
     return { accept: true, reason: null };
   };

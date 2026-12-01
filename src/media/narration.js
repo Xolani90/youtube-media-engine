@@ -53,13 +53,20 @@ function runKokoro(text, outputWavPath, { timeoutMs = resolveKokoroTimeoutMs() }
 // Set to NARRATION_PROVIDER.AUTO to permit a recorded fallback to espeak-ng.
 export const DEFAULT_NARRATION_PROVIDER = NARRATION_PROVIDER.KOKORO;
 
+const NARRATION_MODES = Object.freeze([NARRATION_PROVIDER.ESPEAK, NARRATION_PROVIDER.AUTO, NARRATION_PROVIDER.KOKORO]);
+
+function validateNarrationProviderMode(value, source) {
+  const raw = typeof value === 'string' ? value : String(value);
+  const mode = raw.trim().toLowerCase();
+  if (!NARRATION_MODES.includes(mode)) {
+    throw new Error(`${source} must be one of espeak-ng, auto, kokoro (got "${raw}")`);
+  }
+  return mode;
+}
+
 /** Provider policy from NARRATION_PROVIDER: 'kokoro' (default) | 'auto' | 'espeak-ng'. */
 export function resolveNarrationProviderMode(env = process.env) {
-  const v = (env.NARRATION_PROVIDER || DEFAULT_NARRATION_PROVIDER).trim().toLowerCase();
-  if (![NARRATION_PROVIDER.ESPEAK, NARRATION_PROVIDER.AUTO, NARRATION_PROVIDER.KOKORO].includes(v)) {
-    throw new Error(`NARRATION_PROVIDER must be one of espeak-ng, auto, kokoro (got "${v}")`);
-  }
-  return v;
+  return validateNarrationProviderMode(env.NARRATION_PROVIDER || DEFAULT_NARRATION_PROVIDER, 'NARRATION_PROVIDER');
 }
 
 /**
@@ -79,7 +86,7 @@ export function synthesizeNarration(text, outputWavPath, opts = {}) {
   if (!text || !text.trim()) {
     throw new Error('synthesizeNarration requires non-empty text');
   }
-  const mode = opts.mode ?? resolveNarrationProviderMode();
+  const mode = opts.mode == null ? resolveNarrationProviderMode() : validateNarrationProviderMode(opts.mode, 'opts.mode');
   const engines = { kokoro: runKokoro, [NARRATION_PROVIDER.ESPEAK]: runEspeak, ...(opts.engines || {}) };
 
   if (mode === NARRATION_PROVIDER.ESPEAK) {

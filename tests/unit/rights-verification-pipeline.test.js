@@ -208,6 +208,27 @@ test('DISPUTED assets are excluded from automated eligibility entirely, never au
   cleanup(storage, dbPath);
 });
 
+test('mixed set: a VERIFIED asset plus a DISPUTED asset is NOT an idempotent no-op (fail closed, stays NO_ELIGIBLE_ASSETS)', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const { contentBriefId, contentVersionId } = seedProducedContent(storage);
+
+  const assetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-asset-'));
+  const goodPath = path.join(assetDir, 'good.jpg');
+  fs.writeFileSync(goodPath, 'real-bytes');
+  attachPixabayAsset(storage, contentVersionId, { assetFilePath: goodPath });
+  assert.equal(runRightsVerification({ storage, contentBriefId }).outcome, OUTCOME.PROCESSED);
+
+  const disputedId = attachPixabayAsset(storage, contentVersionId);
+  storage.run(`UPDATE assets SET verification_status = 'DISPUTED' WHERE id = ?`, [disputedId]);
+
+  const result = runRightsVerification({ storage, contentBriefId });
+  assert.equal(result.outcome, OUTCOME.NO_ELIGIBLE_ASSETS, 'a disputed asset must never be reported as already verified');
+
+  fs.rmSync(assetDir, { recursive: true, force: true });
+  cleanup(storage, dbPath);
+});
+
 test('lazy re-verification: an asset already decided under this exact policy id/version is not re-evaluated (idempotent, no duplicate decision rows)', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
@@ -222,7 +243,7 @@ test('lazy re-verification: an asset already decided under this exact policy id/
   assert.equal(first.outcome, OUTCOME.PROCESSED);
 
   const second = runRightsVerification({ storage, contentBriefId });
-  assert.equal(second.outcome, OUTCOME.NO_ELIGIBLE_ASSETS, 're-running under the same policy version must not re-evaluate an already-decided asset');
+  assert.equal(second.outcome, OUTCOME.ALREADY_VERIFIED, 're-running under the same policy version must not re-evaluate an already-decided asset; an all-VERIFIED set is an idempotent no-op, not a failure');
 
   const verificationRepo = new AssetVerificationRepository(storage);
   assert.equal(verificationRepo.getDecisionsForAsset(assetId).length, 1, 'no duplicate decision row');

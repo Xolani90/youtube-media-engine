@@ -6,12 +6,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublication as runPublicationReal } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, prepareGate2Evidence, runGate2, recordVerification } from '../helpers/gate2.js';
+import { verifyGate2Pass } from '../../src/compliance/verify.js';
+import { failingQcGate } from '../helpers/publication-qc.js';
 
 /**
  * These tests exercise the provider-neutral core only, via a mock
@@ -40,6 +43,54 @@ function cleanup(storage, dbPath, ...files) {
 
 function nowISO() {
   return new Date().toISOString();
+}
+
+// Test-only fixture support: mirrors SqliteStorageDriver.migrate() but stops at
+// a chosen filename so a temp DB can be populated on the real 0036 schema
+// before migration 0037 is applied. No production migration code is changed.
+const MIGRATIONS_DIR = path.resolve(process.cwd(), 'src', 'db', 'migrations');
+const MIGRATION_0036 = '0036_gate2_evaluation_records_and_dispositions.sql';
+const MIGRATION_0037 = '0037_publication_attempt_ownership.sql';
+const FK_TOGGLE_MIGRATIONS = new Set([
+  '0012_remove_legacy_claim_columns.sql',
+  '0013_content_versions_state_check.sql',
+  '0017_generalize_stage_retry_identity.sql',
+  '0018_content_versions_final_compliance_state.sql',
+  '0026_provider_scoped_publication_retry.sql',
+  '0028_sources_social_media_role.sql',
+  '0029_research_resumable_recovery.sql'
+]);
+
+async function migrateThrough(storage, throughFile) {
+  storage.db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+  `);
+  const files = fs.readdirSync(MIGRATIONS_DIR)
+    .filter((file) => file.endsWith('.sql') && file <= throughFile)
+    .sort();
+  const applied = new Set(
+    storage.db.prepare('SELECT id FROM schema_migrations').all().map((row) => row.id)
+  );
+  for (const file of files) {
+    if (applied.has(file)) continue;
+    const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
+    const applyMigration = storage.db.transaction(() => {
+      storage.db.exec(sql);
+      storage.db
+        .prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)')
+        .run(file, new Date().toISOString());
+    });
+    if (FK_TOGGLE_MIGRATIONS.has(file)) {
+      storage.db.pragma('foreign_keys = OFF');
+      try { applyMigration(); } finally { storage.db.pragma('foreign_keys = ON'); }
+    } else {
+      applyMigration();
+    }
+  }
+  return files;
 }
 
 // ADR-0032: by default the fixture is a content item that has already passed
@@ -191,6 +242,145 @@ test('confirmed SUCCESS: persists a PUBLISHED row and transitions FINAL_COMPLIAN
   cleanup(storage, dbPath, videoFile);
 });
 
+test('normal success: durable PENDING claim is committed and visible through an independent SQLite connection before adapter returns', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  let callbackCount = 0;
+  let observedDuringPublish = null;
+  let observedByIndependentConnection = null;
+
+  const adapter = new MockAdapter(async (_request, _context) => {
+    callbackCount += 1;
+    observedDuringPublish = storage.get(
+      'SELECT id, content_version_id, provider, status, attempt_count, provider_item_id, provider_url, result_json, failure_reason FROM publications WHERE content_version_id = ? AND provider = ?',
+      [contentVersionId, 'mock']
+    );
+
+    assert.ok(observedDuringPublish, 'publication row must exist and be readable from inside adapter.publish callback');
+    assert.equal(observedDuringPublish.content_version_id, contentVersionId);
+    assert.equal(observedDuringPublish.provider, 'mock');
+    assert.equal(observedDuringPublish.status, 'PENDING', 'durable claim must be visible as PENDING before adapter returns');
+    assert.equal(typeof observedDuringPublish.id, 'string');
+    assert.notEqual(observedDuringPublish.id, '');
+    assert.equal(typeof observedDuringPublish.attempt_count, 'number');
+    assert.ok(observedDuringPublish.attempt_count >= 1, 'newly claimed attempt must have attempt_count >= 1');
+    assert.equal(observedDuringPublish.provider_item_id, null, 'provider success must not be persisted before adapter returns');
+    assert.equal(observedDuringPublish.provider_url, null, 'provider success must not be persisted before adapter returns');
+    assert.equal(observedDuringPublish.result_json, null, 'provider result must not be persisted before adapter returns');
+    assert.equal(observedDuringPublish.failure_reason, null, 'failure reason must not be set for in-flight PENDING claim');
+
+    // Independent read-only connection to the same temp DB file; proves committed visibility outside the driver connection.
+    const independentDb = new Database(dbPath, { readonly: true, fileMustExist: true });
+    let assertionError;
+    try {
+      const rows = independentDb.prepare(
+        'SELECT id, content_version_id, provider, status, attempt_count, provider_item_id, provider_url, result_json, failure_reason FROM publications WHERE content_version_id = ? AND provider = ?'
+      ).all(contentVersionId, 'mock');
+      assert.equal(rows.length, 1, 'exactly one matching publication row must be committed and visible through an independent SQLite connection');
+      observedByIndependentConnection = rows[0];
+      assert.equal(typeof observedByIndependentConnection.id, 'string');
+      assert.notEqual(observedByIndependentConnection.id, '');
+      assert.equal(observedByIndependentConnection.content_version_id, contentVersionId);
+      assert.equal(observedByIndependentConnection.provider, 'mock');
+      assert.equal(observedByIndependentConnection.status, 'PENDING', 'independent SQLite connection must observe committed PENDING claim before adapter returns');
+      assert.equal(typeof observedByIndependentConnection.attempt_count, 'number');
+      assert.ok(observedByIndependentConnection.attempt_count >= 1, 'independently observed attempt_count must be >= 1');
+      assert.equal(observedByIndependentConnection.provider_item_id, null);
+      assert.equal(observedByIndependentConnection.provider_url, null);
+      assert.equal(observedByIndependentConnection.result_json, null);
+      assert.equal(observedByIndependentConnection.failure_reason, null);
+      assert.equal(observedByIndependentConnection.id, observedDuringPublish.id, 'independent connection must observe the same publication row identity');
+    } catch (err) {
+      assertionError = err;
+      throw err;
+    } finally {
+      try {
+        independentDb.close();
+      } catch (closeErr) {
+        if (!assertionError) throw closeErr;
+      }
+    }
+
+    return {
+      status: PUBLICATION_RESULT_STATUS.SUCCESS,
+      provider: 'mock',
+      providerItemId: 'vid-pending-visible',
+      providerUrl: 'https://youtu.be/vid-pending-visible'
+    };
+  });
+
+  const result = await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () =>
+    runPublication({ storage, contentBriefId, provider: 'mock', adapter })
+  );
+
+  assert.equal(callbackCount, 1, 'adapter.publish must be invoked exactly once');
+  assert.ok(observedByIndependentConnection, 'independent connection observation must have occurred before adapter returned');
+  assert.equal(result.outcome, 'PUBLISHED');
+  assert.equal(result.publication.status, 'PUBLISHED');
+  assert.equal(result.publication.id, observedDuringPublish.id, 'same publication row must transition to PUBLISHED');
+  assert.equal(result.publication.provider_item_id, 'vid-pending-visible');
+  assert.equal(result.publication.provider_url, 'https://youtu.be/vid-pending-visible');
+
+  const persisted = storage.get(
+    'SELECT id, content_version_id, provider, status, attempt_count, provider_item_id, provider_url FROM publications WHERE content_version_id = ? AND provider = ?',
+    [contentVersionId, 'mock']
+  );
+  assert.equal(persisted.id, observedDuringPublish.id);
+  assert.equal(persisted.content_version_id, contentVersionId);
+  assert.equal(persisted.provider, 'mock');
+  assert.equal(persisted.status, 'PUBLISHED');
+  assert.equal(persisted.attempt_count, observedDuringPublish.attempt_count);
+  assert.equal(persisted.provider_item_id, 'vid-pending-visible');
+  assert.equal(persisted.provider_url, 'https://youtu.be/vid-pending-visible');
+
+  const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
+  assert.equal(cv.state, 'PUBLISHED');
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('Stage 2C: adapter receives the bound snapshot path, not the original artifact path', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const adapter = new MockAdapter({
+      status: PUBLICATION_RESULT_STATUS.SUCCESS,
+      provider: 'mock',
+      providerItemId: 'snap-bound-video',
+      providerUrl: 'https://example.com/snap-bound-video'
+    });
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+
+    assert.equal(result.outcome, 'PUBLISHED');
+    assert.equal(adapter.calls.length, 1);
+    const request = adapter.calls[0].request;
+    assert.notEqual(request.mediaFilePath, videoFile, 'the adapter must not receive the original mutable artifact path');
+    assert.match(request.mediaFilePath, /\.mp4$/, 'the adapter must receive a snapshot file');
+
+    const publication = storage.get(
+      'SELECT snapshot_id FROM publications WHERE content_version_id = ? AND provider = ?',
+      [contentVersionId, 'mock']
+    );
+    assert.ok(publication.snapshot_id, 'the publication must be bound to a snapshot');
+    const snapshot = storage.get(
+      'SELECT snapshot_path, snapshot_sha256 FROM publication_snapshots WHERE id = ?',
+      [publication.snapshot_id]
+    );
+    assert.equal(request.mediaFilePath, snapshot.snapshot_path);
+    assert.equal(request.mediaChecksum, snapshot.snapshot_sha256);
+  });
+
+  cleanup(storage, dbPath, videoFile);
+});
+
 test('idempotency: a second invocation after confirmed PUBLISHED returns the existing record and never calls the adapter again', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
@@ -243,6 +433,7 @@ test('ambiguous provider result: no transition, never blindly retried on the nex
   await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
     const adapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.AMBIGUOUS, provider: 'mock', reconciliationInfo: { note: 'timeout' } });
     const first = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    console.log('FIRST OUTCOME', first.outcome);
     assert.equal(first.outcome, 'AMBIGUOUS');
 
     const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
@@ -257,24 +448,43 @@ test('ambiguous provider result: no transition, never blindly retried on the nex
   cleanup(storage, dbPath, videoFile);
 });
 
-test('durable provider state: adapter can persist and recover provider-owned state for a PENDING publication', async () => {
+test('durable provider state: AMBIGUOUS retains provider state and active ownership; provider state is not an ownership credential', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
   const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
   fs.writeFileSync(videoFile, 'fake mp4 bytes');
-  const { contentBriefId, contentVersionId, mediaArtifactId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
 
-  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`, `publish:mock2:${contentVersionId}`], async () => {
     const persistedState = {
       sessionUrl: 'https://upload.example/session/abc',
       contentLength: 15
     };
+    let claimed = null;
+    let versionAfterSave = null;
 
     const firstAdapter = new MockAdapter(async (_request, context) => {
       assert.equal(context.providerState, null);
       assert.equal(typeof context.saveProviderState, 'function');
 
+      claimed = storage.get(
+        `SELECT id, status, attempt_token, owner_token, execution_token, ownership_state, state_version
+           FROM publications WHERE content_version_id = ? AND provider = ?`,
+        [contentVersionId, 'mock']
+      );
+      assert.equal(claimed.status, 'PENDING');
+      assert.equal(claimed.ownership_state, 'ACTIVE');
+      assert.ok(claimed.attempt_token, 'attempt_token must be durably claimed before the adapter call');
+      assert.ok(claimed.owner_token, 'owner_token must be durably claimed before the adapter call');
+      assert.ok(claimed.execution_token, 'execution_token must be durably claimed before the adapter call');
+      assert.equal(claimed.state_version, 1);
+
       context.saveProviderState(persistedState);
+      versionAfterSave = storage.get('SELECT state_version FROM publications WHERE id = ?', [claimed.id]).state_version;
+      assert.equal(
+        versionAfterSave, claimed.state_version + 1,
+        'the same owner must advance to the latest committed version after a provider-state write'
+      );
 
       return {
         status: PUBLICATION_RESULT_STATUS.AMBIGUOUS,
@@ -286,56 +496,73 @@ test('durable provider state: adapter can persist and recover provider-owned sta
     const first = await runPublication({
       storage, contentBriefId, provider: 'mock', adapter: firstAdapter
     });
-
     assert.equal(first.outcome, 'AMBIGUOUS');
 
-    const firstRow = storage.get(
-      'SELECT * FROM publications WHERE content_version_id = ? AND provider = ?',
-      [contentVersionId, 'mock']
-    );
+    const firstRow = storage.get('SELECT * FROM publications WHERE id = ?', [claimed.id]);
     assert.equal(firstRow.status, 'AMBIGUOUS');
-
-    // The provider-state callback is deliberately only valid while the
-    // publication is PENDING. Once the adapter returns AMBIGUOUS, the
-    // publication core has moved beyond that state.
     assert.equal(firstRow.provider_state_json, JSON.stringify(persistedState));
+    assert.equal(firstRow.ownership_state, 'ACTIVE', 'AMBIGUOUS is an outcome, not an ownership release');
+    assert.equal(firstRow.owner_token, claimed.owner_token);
+    assert.equal(firstRow.execution_token, claimed.execution_token);
+    assert.equal(firstRow.attempt_token, claimed.attempt_token);
+    assert.equal(firstRow.state_version, versionAfterSave + 1);
 
-    // Recreate the exact recoverable shape a resumable provider would leave
-    // behind: PENDING plus durable provider-owned state.
+    // An external writer may flip status back to PENDING, but that does not
+    // transfer ownership: provider state cannot be used as a takeover
+    // credential.
     storage.run(
-      `UPDATE publications
-          SET status = 'PENDING', result_json = NULL, failure_reason = NULL,
-              provider_state_json = ?, updated_at = ?
+      `UPDATE publications SET status = 'PENDING', result_json = NULL, failure_reason = NULL, updated_at = ?
         WHERE id = ?`,
-      [JSON.stringify(persistedState), nowISO(), firstRow.id]
+      [nowISO(), firstRow.id]
     );
-
-    const secondAdapter = new MockAdapter(async (_request, context) => {
-      assert.deepEqual(context.providerState, persistedState);
-      assert.equal(typeof context.saveProviderState, 'function');
-
-      return {
-        status: PUBLICATION_RESULT_STATUS.SUCCESS,
-        provider: 'mock',
-        providerItemId: 'resumed-video',
-        providerUrl: 'https://example.com/resumed-video'
-      };
+    const secondAdapter = new MockAdapter({
+      status: PUBLICATION_RESULT_STATUS.SUCCESS,
+      provider: 'mock',
+      providerItemId: 'SHOULD_NOT_HAPPEN',
+      providerUrl: 'x'
     });
+    let second;
+    try {
+      second = await runPublication({
+        storage, contentBriefId, provider: 'mock', adapter: secondAdapter
+      });
+    } catch (e) {
+      console.log('SECOND RUN FAILED', e.message);
+      throw e;
+    }
+    assert.equal(second.outcome, 'AMBIGUOUS');
+    assert.equal(second.reason, 'active_owner_protected');
+    assert.equal(secondAdapter.calls.length, 0, 'an active owner must protect an in-flight PENDING row');
+    const protectedRow = storage.get('SELECT * FROM publications WHERE id = ?', [firstRow.id]);
+    assert.equal(protectedRow.status, 'PENDING');
+    assert.equal(protectedRow.owner_token, firstRow.owner_token);
+    assert.equal(protectedRow.state_version, firstRow.state_version);
+    assert.equal(protectedRow.provider_state_json, JSON.stringify(persistedState));
 
-    const second = await runPublication({
-      storage, contentBriefId, provider: 'mock', adapter: secondAdapter
-    });
-
-    assert.equal(second.outcome, 'PUBLISHED');
-    assert.equal(secondAdapter.calls.length, 1);
-
-    const finalRow = storage.get(
-      'SELECT * FROM publications WHERE content_version_id = ? AND provider = ?',
-      [contentVersionId, 'mock']
+    // A separate legacy PENDING row for another provider is still protected:
+    // provider state alone must never authorize a fresh upload or takeover.
+    storage.run(
+      `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, request_json, attempt_count, provider_state_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'mock2', 'PENDING', '{}', 1, ?, ?, ?)`,
+      [crypto.randomUUID(), contentVersionId, firstRow.media_artifact_id, JSON.stringify(persistedState), nowISO(), nowISO()]
     );
-    assert.equal(finalRow.status, 'PUBLISHED');
-    assert.equal(finalRow.provider_item_id, 'resumed-video');
-    assert.equal(finalRow.provider_state_json, null);
+    const thirdAdapter = new MockAdapter({
+      status: PUBLICATION_RESULT_STATUS.SUCCESS,
+      provider: 'mock2',
+      providerItemId: 'SHOULD_NOT_HAPPEN_EITHER',
+      providerUrl: 'x'
+    });
+    const third = await runPublication({
+      storage, contentBriefId, provider: 'mock2', adapter: thirdAdapter
+    });
+    assert.equal(third.outcome, 'AMBIGUOUS');
+    assert.equal(third.reason, 'legacy_pending_unowned_no_reentry');
+    assert.equal(thirdAdapter.calls.length, 0, 'legacy provider state must never trigger re-entry');
+    const finalRow = storage.get('SELECT * FROM publications WHERE id = ?', [firstRow.id]);
+    assert.equal(finalRow.status, 'PENDING');
+    assert.equal(finalRow.provider_state_json, JSON.stringify(persistedState));
+    assert.equal(finalRow.owner_token, firstRow.owner_token);
+    assert.equal(finalRow.ownership_state, 'ACTIVE');
   });
 
   cleanup(storage, dbPath, videoFile);
@@ -363,15 +590,19 @@ test('durable provider state: persisting state for a row that is no longer PENDI
       return { status: PUBLICATION_RESULT_STATUS.AMBIGUOUS, provider: 'mock', reconciliationInfo: { note: 'probe' } };
     });
 
-    await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
 
     assert.match(String(threw?.message), /provider_state_not_persisted/);
     assert.equal(clearThrew, null, 'clearing against a row that already left PENDING is a legitimate no-op');
+    assert.equal(result.outcome, 'STALE_OWNER_WRITE_REJECTED', 'the concurrent writer wins the terminal CAS');
     const row = storage.get(
       'SELECT * FROM publications WHERE content_version_id = ? AND provider = ?',
       [contentVersionId, 'mock']
     );
     assert.equal(row.provider_state_json, null, 'the lost write left nothing behind');
+    assert.equal(row.status, 'AMBIGUOUS', 'the concurrent writer\'s status is not overwritten by the stale owner');
+    assert.equal(row.ownership_state, 'ACTIVE');
+    assert.equal(row.state_version, 1, 'the stale owner does not advance the version');
   });
 
   cleanup(storage, dbPath, videoFile);
@@ -401,6 +632,453 @@ test('crash recovery: a PENDING row left over from an interrupted attempt is tre
 
   const row = storage.get('SELECT * FROM publications WHERE id = ?', [publicationId]);
   assert.equal(row.status, 'AMBIGUOUS');
+  assert.equal(row.owner_token, null, 'no ownership is fabricated for a legacy row');
+  assert.equal(row.execution_token, null);
+  assert.equal(row.attempt_token, null);
+  assert.equal(row.ownership_state, null);
+  assert.equal(row.state_version, 1, 'a legacy fail-closed transition still advances the version');
+  assert.match(row.result_json, /interrupted_prior_attempt/);
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('0037 ownership migration is additive: legacy INSERT shape stays valid and rows remain unowned', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentVersionId, mediaArtifactId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  const columns = new Map(storage.all('PRAGMA table_info(publications)').map((column) => [column.name, column]));
+  for (const name of ['attempt_token', 'owner_token', 'execution_token', 'ownership_state', 'state_version']) {
+    assert.ok(columns.has(name), `${name} must be added by migration 0037`);
+  }
+  assert.equal(columns.get('attempt_token').notnull, 0, 'attempt_token must be nullable for legacy rows');
+  assert.equal(columns.get('owner_token').notnull, 0, 'owner_token must be nullable for legacy rows');
+  assert.equal(columns.get('execution_token').notnull, 0, 'execution_token must be nullable for legacy rows');
+  assert.equal(columns.get('ownership_state').notnull, 0, 'ownership_state must be nullable for legacy rows');
+  assert.equal(columns.get('state_version').notnull, 1, 'state_version must be non-null');
+  assert.equal(columns.get('state_version').dflt_value, '0', 'state_version must default to 0 for legacy rows');
+
+  // The pre-0037 INSERT column list must still work unchanged.
+  const publicationId = crypto.randomUUID();
+  storage.run(
+    `INSERT INTO publications
+       (id, content_version_id, media_artifact_id, provider, status, request_json, attempt_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'mock', 'PENDING', '{}', 1, ?, ?)`,
+    [publicationId, contentVersionId, mediaArtifactId, nowISO(), nowISO()]
+  );
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [publicationId]);
+  assert.equal(row.attempt_token, null);
+  assert.equal(row.owner_token, null);
+  assert.equal(row.execution_token, null);
+  assert.equal(row.ownership_state, null);
+  assert.equal(row.state_version, 0, 'no ownership is fabricated by the migration');
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('migration 0037 upgrades a populated 0036 database additively and is recorded once', async () => {
+  const { storage, dbPath } = freshStorage();
+  const appliedThrough0036 = await migrateThrough(storage, MIGRATION_0036);
+  assert.ok(appliedThrough0036.includes(MIGRATION_0036));
+  assert.equal(appliedThrough0036.includes(MIGRATION_0037), false);
+  assert.equal(
+    storage.get('SELECT COUNT(*) AS n FROM schema_migrations WHERE id = ?', [MIGRATION_0037]).n,
+    0,
+    '0037 must not be applied before the fixture inserts legacy rows'
+  );
+  const preUpgradeColumns = new Set(storage.all('PRAGMA table_info(publications)').map((column) => column.name));
+  for (const name of ['attempt_token', 'owner_token', 'execution_token', 'ownership_state', 'state_version']) {
+    assert.equal(preUpgradeColumns.has(name), false, `${name} must be absent on a true 0036 schema`);
+  }
+
+  const fakeFiles = [];
+  const seeds = [];
+  for (let i = 0; i < 6; i += 1) {
+    const fakeFile = path.join(os.tmpdir(), `pub-migration-${crypto.randomUUID()}.mp4`);
+    fakeFiles.push(fakeFile);
+    seeds.push(seedFullyEligibleContent(storage, { mediaFilePath: fakeFile }));
+  }
+
+  const legacyProviderState = '{"sessionUrl":"https://upload.example/session/legacy","contentLength":42}';
+  const fixtures = [
+    { key: 'pending-null-provider-state', seed: seeds[0], provider: 'mock', status: 'PENDING', resultJson: null, providerStateJson: null, failureReason: null, providerItemId: null, providerUrl: null },
+    { key: 'pending-with-provider-state', seed: seeds[1], provider: 'youtube', status: 'PENDING', resultJson: null, providerStateJson: legacyProviderState, failureReason: null, providerItemId: null, providerUrl: null },
+    { key: 'ambiguous', seed: seeds[2], provider: 'tiktok', status: 'AMBIGUOUS', resultJson: JSON.stringify({ status: 'AMBIGUOUS', note: 'legacy_unresolved' }), providerStateJson: null, failureReason: null, providerItemId: null, providerUrl: null },
+    { key: 'failed', seed: seeds[3], provider: 'facebook', status: 'FAILED', resultJson: JSON.stringify({ status: 'EXPLICIT_FAILURE', errorClass: 'REJECTED_METADATA' }), providerStateJson: null, failureReason: 'REJECTED_METADATA', providerItemId: null, providerUrl: null },
+    { key: 'published', seed: seeds[4], provider: 'mock', status: 'PUBLISHED', resultJson: JSON.stringify({ status: 'SUCCESS', providerItemId: 'legacy-video' }), providerStateJson: null, failureReason: null, providerItemId: 'legacy-video', providerUrl: 'https://example.com/legacy-video' }
+  ];
+
+  const ids = {};
+  for (const fixture of fixtures) {
+    const id = crypto.randomUUID();
+    ids[fixture.key] = id;
+    storage.run(
+      `INSERT INTO publications
+         (id, content_version_id, media_artifact_id, provider, status, request_json,
+          provider_item_id, provider_url, result_json, failure_reason, provider_state_json,
+          attempt_count, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, 1, ?, ?)`,
+      [id, fixture.seed.contentVersionId, fixture.seed.mediaArtifactId, fixture.provider, fixture.status,
+        fixture.providerItemId, fixture.providerUrl, fixture.resultJson, fixture.failureReason,
+        fixture.providerStateJson, nowISO(), nowISO()]
+    );
+  }
+
+  const relevantColumns = `id, status, request_json, provider_item_id, provider_url, result_json,
+                           failure_reason, provider_state_json, attempt_count, created_at, updated_at`;
+  const before = storage.all(`SELECT ${relevantColumns} FROM publications ORDER BY id`);
+  assert.equal(before.length, 5);
+
+  await storage.migrate();
+
+  const after = storage.all(`SELECT ${relevantColumns} FROM publications ORDER BY id`);
+  assert.deepEqual(after, before, '0037 must preserve all legacy status/result/provider-state values');
+  assert.equal(
+    storage.get('SELECT provider_state_json FROM publications WHERE id = ?', [ids['pending-with-provider-state']]).provider_state_json,
+    legacyProviderState,
+    'existing provider_state_json must remain value-for-value unchanged'
+  );
+
+  const columns = new Map(storage.all('PRAGMA table_info(publications)').map((column) => [column.name, column]));
+  for (const name of ['attempt_token', 'owner_token', 'execution_token', 'ownership_state', 'state_version']) {
+    assert.ok(columns.has(name), `${name} must be added by migration 0037`);
+  }
+  const migratedRows = storage.all(
+    `SELECT id, attempt_token, owner_token, execution_token, ownership_state, state_version
+       FROM publications ORDER BY id`
+  );
+  assert.equal(migratedRows.length, 5);
+  for (const row of migratedRows) {
+    assert.equal(row.attempt_token, null, `${row.id} must remain unowned`);
+    assert.equal(row.owner_token, null, `${row.id} must remain unowned`);
+    assert.equal(row.execution_token, null, `${row.id} must remain unowned`);
+    assert.equal(row.ownership_state, null, `${row.id} must remain unowned`);
+    assert.equal(row.state_version, 0, `${row.id} must default to state_version 0`);
+  }
+
+  // A pre-0037 INSERT column list must remain valid after the additive migration.
+  const legacyInsertId = crypto.randomUUID();
+  storage.run(
+    `INSERT INTO publications
+       (id, content_version_id, media_artifact_id, provider, status, request_json, attempt_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'mock', 'PENDING', '{}', 1, ?, ?)`,
+    [legacyInsertId, seeds[5].contentVersionId, seeds[5].mediaArtifactId, nowISO(), nowISO()]
+  );
+  const legacyInsertRow = storage.get('SELECT * FROM publications WHERE id = ?', [legacyInsertId]);
+  assert.equal(legacyInsertRow.attempt_token, null);
+  assert.equal(legacyInsertRow.owner_token, null);
+  assert.equal(legacyInsertRow.execution_token, null);
+  assert.equal(legacyInsertRow.ownership_state, null);
+  assert.equal(legacyInsertRow.state_version, 0);
+
+  const appliedAt = storage.get(
+    'SELECT applied_at FROM schema_migrations WHERE id = ?', [MIGRATION_0037]
+  )?.applied_at;
+  assert.ok(appliedAt, '0037 must be recorded in schema_migrations');
+
+  const reopened = new SqliteStorageDriver({ dbPath });
+  try {
+    await reopened.migrate();
+    assert.equal(
+      reopened.get('SELECT COUNT(*) AS n FROM schema_migrations WHERE id = ?', [MIGRATION_0037]).n,
+      1,
+      '0037 must not be applied twice on a subsequent initialization'
+    );
+    assert.equal(
+      reopened.get('SELECT applied_at FROM schema_migrations WHERE id = ?', [MIGRATION_0037]).applied_at,
+      appliedAt,
+      'a repeated initialize must not rewrite the 0037 applied_at record'
+    );
+  } finally {
+    reopened.close();
+  }
+
+  cleanup(storage, dbPath, ...fakeFiles);
+});
+
+test('a fresh claim durably assigns owner/execution/attempt tokens and terminal success releases ownership through CAS', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  let claimed = null;
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const adapter = new MockAdapter(async () => {
+      claimed = storage.get(
+        `SELECT id, status, attempt_token, owner_token, execution_token, ownership_state, state_version
+           FROM publications WHERE content_version_id = ? AND provider = ?`,
+        [contentVersionId, 'mock']
+      );
+      return {
+        status: PUBLICATION_RESULT_STATUS.SUCCESS,
+        provider: 'mock',
+        providerItemId: 'owned-video',
+        providerUrl: 'https://example.com/owned-video'
+      };
+    });
+
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(result.outcome, 'PUBLISHED');
+  });
+
+  assert.equal(claimed.status, 'PENDING');
+  assert.equal(claimed.ownership_state, 'ACTIVE');
+  assert.ok(claimed.attempt_token);
+  assert.ok(claimed.owner_token);
+  assert.ok(claimed.execution_token);
+  assert.equal(claimed.state_version, 1);
+
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [claimed.id]);
+  assert.equal(row.status, 'PUBLISHED');
+  assert.equal(row.ownership_state, 'RELEASED', 'a normal terminal disposition releases ownership');
+  assert.equal(row.state_version, claimed.state_version + 1);
+  assert.equal(row.owner_token, claimed.owner_token, 'terminal release retains the attempt identity');
+  assert.equal(row.execution_token, claimed.execution_token);
+  assert.equal(row.attempt_token, claimed.attempt_token);
+
+  const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
+  assert.equal(cv.state, 'PUBLISHED');
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('CAS rejects a stale state_version even for the same owner: no result overwrite and no lifecycle transition', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  let claimed = null;
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const competitor = new Database(dbPath);
+    const adapter = new MockAdapter(async () => {
+      claimed = storage.get(
+        `SELECT id, status, attempt_token, owner_token, execution_token, ownership_state, state_version
+           FROM publications WHERE content_version_id = ? AND provider = ?`,
+        [contentVersionId, 'mock']
+      );
+      try {
+        // A second independent process advances the version while this
+        // attempt is in flight. The original owner's token is unchanged;
+        // only the version is stale.
+        competitor.prepare(
+          'UPDATE publications SET state_version = state_version + 1, updated_at = ? WHERE id = ?'
+        ).run(nowISO(), claimed.id);
+      } finally {
+        competitor.close();
+      }
+      return {
+        status: PUBLICATION_RESULT_STATUS.SUCCESS,
+        provider: 'mock',
+        providerItemId: 'STALE_SHOULD_NOT_BE_PERSISTED',
+        providerUrl: 'https://example.com/stale'
+      };
+    });
+
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(result.outcome, 'STALE_OWNER_WRITE_REJECTED');
+    assert.match(result.reason, /published_write_state_version_changed/);
+  });
+
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [claimed.id]);
+  assert.equal(row.status, 'PENDING', 'the stale owner must not finalize the row');
+  assert.equal(row.state_version, claimed.state_version + 1);
+  assert.equal(row.provider_item_id, null);
+  assert.equal(row.result_json, null);
+  assert.equal(row.ownership_state, 'ACTIVE');
+  assert.equal(row.owner_token, claimed.owner_token);
+  assert.equal(row.execution_token, claimed.execution_token);
+
+  const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
+  assert.equal(cv.state, 'FINAL_COMPLIANCE', 'no lifecycle transition may follow a rejected CAS');
+
+  const logs = storage.all(
+    `SELECT decision, reason FROM decision_log WHERE decision = 'STALE_OWNER_WRITE_REJECTED'`
+  );
+  assert.equal(logs.length, 1);
+  assert.match(logs[0].reason, /state_version_changed/);
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('CAS rejects a different owner token at the same status: provider result cannot be stolen by another process', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  const takeoverOwner = crypto.randomUUID();
+  const takeoverExecution = crypto.randomUUID();
+  let claimed = null;
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const competitor = new Database(dbPath);
+    const adapter = new MockAdapter(async () => {
+      claimed = storage.get(
+        `SELECT id, status, attempt_token, owner_token, execution_token, ownership_state, state_version
+           FROM publications WHERE content_version_id = ? AND provider = ?`,
+        [contentVersionId, 'mock']
+      );
+      assert.notEqual(claimed.owner_token, takeoverOwner);
+      try {
+        competitor.prepare(
+          `UPDATE publications
+              SET state_version = state_version + 1, updated_at = ?
+            WHERE id = ?`
+        ).run(nowISO(), claimed.id);
+      } finally {
+        competitor.close();
+      }
+      return {
+        status: PUBLICATION_RESULT_STATUS.SUCCESS,
+        provider: 'mock',
+        providerItemId: 'STOLEN_SHOULD_NOT_BE_PERSISTED',
+        providerUrl: 'https://example.com/stolen'
+      };
+    });
+
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(result.outcome, 'STALE_OWNER_WRITE_REJECTED');
+    assert.match(result.reason, /published_write_state_version_changed/);
+  });
+
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [claimed.id]);
+  assert.equal(row.status, 'PENDING');
+  assert.equal(row.owner_token, claimed.owner_token);
+  assert.equal(row.execution_token, claimed.execution_token);
+  assert.equal(row.provider_item_id, null);
+  assert.equal(row.result_json, null);
+
+  const logs = storage.all(
+    `SELECT decision, reason FROM decision_log WHERE decision = 'STALE_OWNER_WRITE_REJECTED'`
+  );
+  assert.equal(logs.length, 1);
+  assert.match(logs[0].reason, /state_version_changed/);
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('CAS rejects a changed execution_token only: no terminal write and no token values in diagnostics', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  const replacementExecution = crypto.randomUUID();
+  const persistedState = { sessionUrl: 'https://upload.example/session/execution-only', contentLength: 15 };
+  const preexistingResult = JSON.stringify({ status: PUBLICATION_RESULT_STATUS.AMBIGUOUS, note: 'preexisting_result_marker' });
+  let claimed = null;
+
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const competitor = new Database(dbPath);
+    const adapter = new MockAdapter(async (_request, context) => {
+      // Establish durable provider state and a pre-existing result marker on
+      // the owning connection. The competing connection below changes ONLY
+      // execution_token; status, owner/attempt tokens and version stay intact.
+      context.saveProviderState(persistedState);
+      storage.run(
+        `UPDATE publications SET result_json = ?, updated_at = ?
+          WHERE content_version_id = ? AND provider = ?`,
+        [preexistingResult, nowISO(), contentVersionId, 'mock']
+      );
+      claimed = storage.get(
+        `SELECT id, status, attempt_token, owner_token, execution_token, ownership_state, state_version
+           FROM publications WHERE content_version_id = ? AND provider = ?`,
+        [contentVersionId, 'mock']
+      );
+      assert.equal(claimed.status, 'PENDING');
+      assert.equal(claimed.ownership_state, 'ACTIVE');
+      assert.notEqual(claimed.execution_token, replacementExecution);
+      try {
+        const changed = competitor.prepare(
+          'UPDATE publications SET state_version = state_version + 1, updated_at = ? WHERE id = ?'
+        ).run(nowISO(), claimed.id);
+        assert.equal(changed.changes, 1, 'the competing connection must advance only state_version');
+      } finally {
+        competitor.close();
+      }
+      return {
+        status: PUBLICATION_RESULT_STATUS.SUCCESS,
+        provider: 'mock',
+        providerItemId: 'EXECUTION_ONLY_STALE_SHOULD_NOT_BE_PERSISTED',
+        providerUrl: 'https://example.com/execution-only-stale'
+      };
+    });
+
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(result.outcome, 'STALE_OWNER_WRITE_REJECTED');
+    assert.match(result.reason, /published_write_state_version_changed/);
+  });
+
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [claimed.id]);
+  assert.equal(row.status, 'PENDING', 'the stale state version must not finalize the row');
+  assert.equal(row.provider_item_id, null, 'no provider item id from the stale owner');
+  assert.equal(row.provider_url, null, 'no provider url from the stale owner');
+  assert.equal(row.result_json, preexistingResult, 'existing result data is preserved');
+  assert.equal(row.provider_state_json, JSON.stringify(persistedState), 'provider state is preserved');
+  assert.equal(row.owner_token, claimed.owner_token);
+  assert.equal(row.attempt_token, claimed.attempt_token);
+  assert.equal(row.execution_token, claimed.execution_token);
+  assert.equal(row.ownership_state, 'ACTIVE');
+  assert.equal(row.state_version, claimed.state_version + 1, 'the competing connection advanced the version');
+
+  const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
+  assert.equal(cv.state, 'FINAL_COMPLIANCE', 'a stale execution token must not advance the lifecycle');
+
+  const staleLogs = storage.all(
+    `SELECT reason FROM decision_log WHERE decision = 'STALE_OWNER_WRITE_REJECTED'`
+  );
+  assert.equal(staleLogs.length, 1);
+  assert.match(staleLogs[0].reason, /state_version_changed/);
+  const allReasons = storage.all('SELECT reason FROM decision_log').map((entry) => entry.reason).join('|');
+  for (const token of [claimed.attempt_token, claimed.owner_token, claimed.execution_token, replacementExecution]) {
+    assert.equal(allReasons.includes(token), false, 'no ownership token value may appear in decision logs');
+  }
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('legacy AMBIGUOUS rows without ownership remain protected and unmodified', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId, mediaArtifactId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  const publicationId = crypto.randomUUID();
+  const legacyResult = JSON.stringify({ status: PUBLICATION_RESULT_STATUS.AMBIGUOUS, note: 'legacy_unresolved' });
+  storage.run(
+    `INSERT INTO publications
+       (id, content_version_id, media_artifact_id, provider, status, request_json, result_json, attempt_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'mock', 'AMBIGUOUS', '{}', ?, 1, ?, ?)`,
+    [publicationId, contentVersionId, mediaArtifactId, legacyResult, nowISO(), nowISO()]
+  );
+
+  await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const adapter = new MockAdapter({
+      status: PUBLICATION_RESULT_STATUS.SUCCESS,
+      provider: 'mock',
+      providerItemId: 'SHOULD_NOT_HAPPEN',
+      providerUrl: 'x'
+    });
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    assert.equal(result.outcome, 'AMBIGUOUS');
+    assert.equal(result.reason, 'previously_ambiguous_not_auto_retried');
+    assert.equal(adapter.calls.length, 0);
+  });
+
+  const row = storage.get('SELECT * FROM publications WHERE id = ?', [publicationId]);
+  assert.equal(row.status, 'AMBIGUOUS');
+  assert.equal(row.result_json, legacyResult);
+  assert.equal(row.owner_token, null);
+  assert.equal(row.ownership_state, null);
+  assert.equal(row.state_version, 0, 'a protected legacy row is not silently upgraded');
 
   cleanup(storage, dbPath, videoFile);
 });
@@ -747,13 +1425,54 @@ test('FAILED can be retried successfully: same row is reused, provider called ex
   fs.writeFileSync(videoFile, 'fake mp4 bytes');
   const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
 
+  let failedIdentity = null;
+  let reclaimedIdentity = null;
   await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
     const failingAdapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE, provider: 'mock', errorClass: 'REJECTED_METADATA', retryable: false });
     const first = await runPublication({ storage, contentBriefId, provider: 'mock', adapter: failingAdapter });
     assert.equal(first.publication.status, 'FAILED');
     const failedPublicationId = first.publication.id;
 
-    const succeedingAdapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'mock', providerItemId: 'vid-retry-ok', providerUrl: 'https://youtu.be/vid-retry-ok' });
+    failedIdentity = storage.get(
+      `SELECT id, attempt_token, owner_token, execution_token, ownership_state, state_version, attempt_count
+         FROM publications WHERE id = ?`,
+      [failedPublicationId]
+    );
+    assert.equal(failedIdentity.ownership_state, 'RELEASED', 'a confirmed FAILED disposition releases ownership');
+
+    const succeedingAdapter = new MockAdapter(async () => {
+      reclaimedIdentity = storage.get(
+        `SELECT id, attempt_token, owner_token, execution_token, ownership_state, state_version, attempt_count
+           FROM publications WHERE id = ?`,
+        [failedPublicationId]
+      );
+
+      // The previous owner's exact tuple must no longer be authorized to
+      // write after a legitimate reclaim has rotated the identity.
+      const staleWriter = new Database(dbPath);
+      try {
+        const rejected = staleWriter.prepare(
+          `UPDATE publications SET status = 'FAILED', result_json = ?
+             WHERE id = ? AND status = 'PENDING'
+               AND owner_token = ? AND execution_token = ? AND attempt_token = ?
+               AND state_version = ? AND ownership_state = 'ACTIVE'`
+        ).run(
+          JSON.stringify({ status: 'STALE_PREVIOUS_OWNER' }), failedPublicationId,
+          failedIdentity.owner_token, failedIdentity.execution_token, failedIdentity.attempt_token,
+          failedIdentity.state_version
+        );
+        assert.equal(rejected.changes, 0, 'the previous owner token tuple must not write after reclaim');
+      } finally {
+        staleWriter.close();
+      }
+
+      return {
+        status: PUBLICATION_RESULT_STATUS.SUCCESS,
+        provider: 'mock',
+        providerItemId: 'vid-retry-ok',
+        providerUrl: 'https://youtu.be/vid-retry-ok'
+      };
+    });
     const second = await runPublication({ storage, contentBriefId, provider: 'mock', adapter: succeedingAdapter });
 
     assert.equal(second.outcome, 'PUBLISHED');
@@ -764,10 +1483,29 @@ test('FAILED can be retried successfully: same row is reused, provider called ex
     assert.equal(failingAdapter.calls.length, 1, 'the first attempt still only called the provider once');
   });
 
+  assert.ok(failedIdentity, 'the original FAILED identity must have been captured');
+  assert.ok(reclaimedIdentity, 'the reclaimed identity must have been captured during the successful adapter call');
+  assert.equal(reclaimedIdentity.id, failedIdentity.id, 'the same row is reused');
+  assert.notEqual(reclaimedIdentity.attempt_token, failedIdentity.attempt_token, 'attempt_token rotates on reclaim');
+  assert.notEqual(reclaimedIdentity.owner_token, failedIdentity.owner_token, 'owner_token rotates on reclaim');
+  assert.notEqual(reclaimedIdentity.execution_token, failedIdentity.execution_token, 'execution_token rotates on reclaim');
+  assert.equal(reclaimedIdentity.ownership_state, 'ACTIVE', 'a valid reclaim becomes active ownership');
+  assert.equal(
+    reclaimedIdentity.state_version,
+    failedIdentity.state_version + 1,
+    'state_version increases monotonically on reclaim'
+  );
+  assert.equal(reclaimedIdentity.attempt_count, failedIdentity.attempt_count + 1, 'attempt_count increases exactly once');
+
   const rows = storage.all('SELECT * FROM publications WHERE content_version_id = ?', [contentVersionId]);
   assert.equal(rows.length, 1, 'no duplicate publication row for this (content_version, provider)');
   assert.equal(rows[0].status, 'PUBLISHED');
   assert.equal(rows[0].attempt_count, 2, 'attempt_count must reflect the second attempt');
+  assert.equal(rows[0].attempt_token, reclaimedIdentity.attempt_token);
+  assert.equal(rows[0].owner_token, reclaimedIdentity.owner_token);
+  assert.equal(rows[0].execution_token, reclaimedIdentity.execution_token);
+  assert.equal(rows[0].ownership_state, 'RELEASED', 'terminal success releases the reclaimed owner');
+  assert.equal(rows[0].state_version, reclaimedIdentity.state_version + 1);
 
   const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersionId]);
   assert.equal(cv.state, 'PUBLISHED');
@@ -922,10 +1660,37 @@ function conflictingReclaim(contentVersionId, provider) {
   return (dbPath) => {
     const raw = new Database(dbPath);
     try {
-      raw.prepare(
-        `UPDATE publications SET status = 'PENDING', attempt_count = attempt_count + 1, updated_at = ?
-         WHERE content_version_id = ? AND provider = ? AND status = 'FAILED'`
-      ).run(nowISO(), contentVersionId, provider);
+      raw.pragma('foreign_keys = OFF');
+      const pub = raw.prepare(
+        `SELECT id, attempt_count, state_version
+           FROM publications
+          WHERE content_version_id = ? AND provider = ? AND status = 'FAILED'
+            AND (ownership_state IS NULL OR ownership_state = 'RELEASED')`
+      ).get(contentVersionId, provider);
+      if (!pub) { console.log('no pub found'); return { changes: 0 }; }
+      const newAttemptToken = crypto.randomUUID();
+      const newSnapshotId = crypto.randomUUID();
+      try {
+        raw.prepare(
+          `INSERT INTO publication_attempt_snapshots
+             (attempt_token, publication_id, content_version_id, snapshot_id,
+              attempt_number, state_version, created_at, schema_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+        ).run(newAttemptToken, pub.id, contentVersionId, newSnapshotId, pub.attempt_count + 1, pub.state_version + 1, nowISO());
+      } catch (e) {
+        console.log('helper history insert FAILED:', e.message);
+        throw e;
+      }
+      return raw.prepare(
+        `UPDATE publications
+            SET status = 'PENDING', attempt_count = attempt_count + 1, updated_at = ?,
+                attempt_token = ?, owner_token = ?, execution_token = ?,
+                ownership_state = 'ACTIVE', state_version = state_version + 1,
+                provider_state_json = NULL,
+                snapshot_id = ?, publication_target = 'LONGFORM'
+          WHERE content_version_id = ? AND provider = ? AND status = 'FAILED'
+            AND (ownership_state IS NULL OR ownership_state = 'RELEASED')`
+      ).run(nowISO(), newAttemptToken, crypto.randomUUID(), crypto.randomUUID(), newSnapshotId, contentVersionId, provider);
     } finally {
       raw.close();
     }
@@ -939,17 +1704,27 @@ test('concurrency safety: two simultaneous reclaim attempts on the same FAILED r
   fs.writeFileSync(videoFile, 'fake mp4 bytes');
   const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
 
+  let failedIdentity = null;
+  let winnerChanges = null;
   await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
     const firstAdapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE, provider: 'mock', errorClass: 'REJECTED_METADATA', retryable: false });
-    await runPublication({ storage, contentBriefId, provider: 'mock', adapter: firstAdapter });
+    const first = await runPublication({ storage, contentBriefId, provider: 'mock', adapter: firstAdapter });
+    failedIdentity = storage.get(
+      `SELECT id, attempt_token, owner_token, execution_token, ownership_state, state_version, attempt_count
+         FROM publications WHERE id = ?`,
+      [first.publication.id]
+    );
 
     // A second, independent connection reclaims (FAILED -> PENDING) the
     // exact same row at the moment this run's own reclaim transaction
     // has already read it -- a genuine cross-connection race on the
     // reclaim itself, not merely on the initial SELECT.
+    const competingReclaim = conflictingReclaim(contentVersionId, 'mock');
     const wrapped = new BusySnapshotStorage(storage, dbPath, {
       triggers: 1,
-      conflictingWrite: conflictingReclaim(contentVersionId, 'mock')
+      conflictingWrite: (raceDbPath) => {
+        winnerChanges = competingReclaim(raceDbPath).changes;
+      }
     });
     const loserAdapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'mock', providerItemId: 'loser', providerUrl: 'x' });
     const result = await runPublication({ storage: wrapped, contentBriefId, provider: 'mock', adapter: loserAdapter });
@@ -957,13 +1732,20 @@ test('concurrency safety: two simultaneous reclaim attempts on the same FAILED r
     assert.equal(result.outcome, 'AMBIGUOUS');
     assert.equal(result.reason, 'concurrent_attempt_in_progress');
     assert.equal(loserAdapter.calls.length, 0, 'the losing concurrent reclaim attempt must never call the provider');
+    assert.equal(firstAdapter.calls.length, 1, 'the initial FAILED attempt made the only adapter call before the race');
     assert.equal(wrapped.triggerCount, 1, 'the reproduction hook must actually have fired');
   });
 
+  assert.equal(winnerChanges, 1, 'exactly one competing reclaim claimant must succeed');
   const rows = storage.all('SELECT * FROM publications WHERE content_version_id = ?', [contentVersionId]);
   assert.equal(rows.length, 1, 'still just the one row -- no duplicate from either connection');
   assert.equal(rows[0].status, 'PENDING', 'the winning connection\'s reclaim is the one that took effect');
   assert.equal(rows[0].attempt_count, 2, 'only the single winning reclaim incremented attempt_count');
+  assert.notEqual(rows[0].attempt_token, failedIdentity.attempt_token, 'the winning reclaim rotates attempt_token');
+  assert.notEqual(rows[0].owner_token, failedIdentity.owner_token, 'the winning reclaim rotates owner_token');
+  assert.notEqual(rows[0].execution_token, failedIdentity.execution_token, 'the winning reclaim rotates execution_token');
+  assert.equal(rows[0].ownership_state, 'ACTIVE', 'the winning reclaim is the only active owner');
+  assert.equal(rows[0].state_version, failedIdentity.state_version + 1, 'only the winning reclaim advances state_version');
 
   cleanup(storage, dbPath, videoFile);
 });
@@ -1552,7 +2334,11 @@ test('ADR-0030 (real YouTubeAdapter + mocked fetch): standing PUBLIC request, Yo
   assert.equal(second.outcome, 'VISIBILITY_MISMATCH');
   assert.equal(urls.length, 3, 'no second upload');
   assert.deepEqual(publicationRetryRows(storage, contentVersionId), []);
-  assert.equal(JSON.stringify(first.publication).includes('tok'), false, 'no access token persisted');
+  // AUD-008 adds *_token column names; assert on persisted VALUES, not on
+  // column names, so the UUID ownership tokens are not mistaken for a
+  // leaked OAuth access token.
+  const persistedValues = Object.values(first.publication).filter((value) => typeof value === 'string').join('|');
+  assert.equal(persistedValues.includes('tok'), false, 'no access token value persisted');
 
   cleanup(storage, dbPath, videoFile);
 });
@@ -1655,6 +2441,131 @@ test('B1b. direct runPublication on a PRODUCED item WITH a FAILED publication ro
   cleanup(storage, dbPath, videoFile);
 });
 
+test('B1d. direct runPublication on a FINAL_COMPLIANCE item with a FAILED publication row and a stale Gate 2 PASS refuses before D-C2, claim, and provider', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId, mediaArtifactId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  assert.equal(storage.get('SELECT state FROM content_versions WHERE id = ?', [contentVersionId]).state, 'FINAL_COMPLIANCE');
+  const preMutationVerification = verifyGate2Pass(storage, contentVersionId);
+  assert.equal(preMutationVerification.authorizing, true, 'control: genuine Gate 2 PASS must be authorizing before stale mutation');
+
+  const publicationId = crypto.randomUUID();
+  const createdAt = nowISO();
+  storage.run(
+    `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, request_json, failure_reason, attempt_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'mock', 'FAILED', '{}', 'PROVIDER_FAILURE', 1, ?, ?)`,
+    [publicationId, contentVersionId, mediaArtifactId, createdAt, createdAt]
+  );
+  const before = storage.get('SELECT * FROM publications WHERE id = ?', [publicationId]);
+
+  fs.writeFileSync(videoFile, 'tampered media bytes after gate2 pass');
+  assert.ok(fs.existsSync(videoFile), 'mutated media file remains present for fresh Gate 2 verification');
+
+  const adapter = new ForbiddenAdapter();
+  const result = await withLiveAuthorized([`publish:mock:${contentVersionId}`], () =>
+    runPublication({ storage, contentBriefId, provider: 'mock', adapter })
+  );
+
+  assert.equal(result.outcome, 'GATE2_NOT_AUTHORIZING');
+  assert.equal(result.reason, 'MEDIA_CHECKSUM_MISMATCH');
+  assert.equal(result.publication, null, 'no publication row is returned on Gate 2 refusal');
+  assert.equal(adapter.calls.length, 0, 'the provider adapter was never invoked');
+
+  assert.equal(
+    storage.get(`SELECT id FROM decision_log WHERE decision = 'AUTHORIZATION_GRANTED' AND subject_id = ?`, [contentVersionId]),
+    undefined,
+    'D-C2 authorization must not be granted before stale Gate 2 refusal'
+  );
+
+  const rows = storage.all('SELECT * FROM publications WHERE content_version_id = ? AND provider = ?', [contentVersionId, 'mock']);
+  assert.equal(rows.length, 1, 'no duplicate/PENDING publication row created');
+  assert.equal(rows[0].id, publicationId, 'FAILED row identity unchanged');
+  assert.equal(rows[0].status, 'FAILED', 'FAILED row was not reclaimed to PENDING');
+  assert.equal(rows[0].attempt_count, before.attempt_count, 'attempt count unchanged by blocked reclaim');
+  assert.equal(rows[0].content_version_id, before.content_version_id);
+  assert.equal(rows[0].media_artifact_id, before.media_artifact_id);
+  assert.equal(rows[0].provider, before.provider);
+  assert.equal(rows[0].provider_item_id, before.provider_item_id);
+  assert.equal(rows[0].provider_url, before.provider_url);
+  assert.equal(rows[0].result_json, before.result_json);
+  assert.equal(rows[0].failure_reason, before.failure_reason);
+
+  assert.equal(storage.get('SELECT state FROM content_versions WHERE id = ?', [contentVersionId]).state, 'FINAL_COMPLIANCE');
+  const gate2Log = storage.get(`SELECT reason FROM decision_log WHERE decision = 'GATE2_NOT_AUTHORIZING' AND subject_id = ?`, [contentVersionId]);
+  assert.ok(gate2Log, 'Gate 2 refusal is recorded in decision log');
+  assert.match(gate2Log.reason, /MEDIA_CHECKSUM_MISMATCH/);
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('B1e. direct runPublication on a FINAL_COMPLIANCE item with a FAILED publication row and revoked D-C2 authorization refuses before claim and provider', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId, mediaArtifactId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  assert.equal(storage.get('SELECT state FROM content_versions WHERE id = ?', [contentVersionId]).state, 'FINAL_COMPLIANCE');
+  const preMutationVerification = verifyGate2Pass(storage, contentVersionId);
+  assert.equal(preMutationVerification.authorizing, true, 'control: genuine Gate 2 PASS must be authorizing before D-C2 revocation');
+
+  const publicationId = crypto.randomUUID();
+  const createdAt = nowISO();
+  storage.run(
+    `INSERT INTO publications (id, content_version_id, media_artifact_id, provider, status, request_json, failure_reason, attempt_count, created_at, updated_at)
+     VALUES (?, ?, ?, 'mock', 'FAILED', '{}', 'PROVIDER_FAILURE', 1, ?, ?)`,
+    [publicationId, contentVersionId, mediaArtifactId, createdAt, createdAt]
+  );
+  const before = storage.get('SELECT * FROM publications WHERE id = ?', [publicationId]);
+
+  const action = `publish:mock:${contentVersionId}`;
+  await withLiveAuthorized([action], async (filePath) => {
+    const beforeAuth = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.ok(Array.isArray(beforeAuth) && beforeAuth.includes(action), 'control: exact D-C2 action must be present before revocation');
+
+    fs.writeFileSync(filePath, JSON.stringify(beforeAuth.filter((entry) => entry !== action)));
+
+    const afterAuth = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.ok(Array.isArray(afterAuth) && !afterAuth.includes(action), 'exact D-C2 action must be absent after revocation');
+
+    const adapter = new ForbiddenAdapter();
+    const result = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+
+    assert.equal(result.outcome, 'AUTHORIZATION_DENIED');
+    assert.match(result.reason, /denied: not present in Owner-controlled/);
+    assert.equal(adapter.calls.length, 0, 'provider adapter must not be invoked after D-C2 revocation');
+
+    assert.equal(
+      storage.get(`SELECT id FROM decision_log WHERE decision = 'AUTHORIZATION_GRANTED' AND subject_id = ?`, [contentVersionId]),
+      undefined,
+      'D-C2 authorization must not be granted when exact action was revoked'
+    );
+    const deniedLog = storage.get(`SELECT reason FROM decision_log WHERE decision = 'AUTHORIZATION_DENIED' AND subject_id = ?`, [contentVersionId]);
+    assert.ok(deniedLog, 'AUTHORIZATION_DENIED decision is recorded');
+    assert.match(deniedLog.reason, /denied: not present in Owner-controlled/);
+  });
+
+  const rows = storage.all('SELECT * FROM publications WHERE content_version_id = ? AND provider = ?', [contentVersionId, 'mock']);
+  assert.equal(rows.length, 1, 'no new PENDING/publication row created');
+  assert.equal(rows[0].id, publicationId, 'FAILED row identity unchanged');
+  assert.equal(rows[0].status, 'FAILED', 'FAILED row was not reclaimed to PENDING');
+  assert.equal(rows[0].attempt_count, before.attempt_count, 'attempt count unchanged by D-C2 refusal');
+  assert.equal(rows[0].content_version_id, before.content_version_id);
+  assert.equal(rows[0].media_artifact_id, before.media_artifact_id);
+  assert.equal(rows[0].provider, before.provider);
+  assert.equal(rows[0].provider_item_id, before.provider_item_id);
+  assert.equal(rows[0].provider_url, before.provider_url);
+  assert.equal(rows[0].result_json, before.result_json);
+  assert.equal(rows[0].failure_reason, before.failure_reason);
+
+  assert.equal(storage.get('SELECT state FROM content_versions WHERE id = ?', [contentVersionId]).state, 'FINAL_COMPLIANCE');
+
+  cleanup(storage, dbPath, videoFile);
+});
+
 test('B1c. reconciliation for a PRODUCED item with a PENDING publication row is NOT broken by Gate 2: the interrupted attempt is still resolved to AMBIGUOUS', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
@@ -1725,6 +2636,48 @@ test('B4. ADR-0032 s16: a confirmed provider SUCCESS is never lost when the loca
   // Exactly one attempt, one row, and no retry budget consumed.
   assert.equal(count(storage, 'SELECT COUNT(*) n FROM publications'), 1);
   assert.deepEqual(publicationRetryRows(storage, contentVersionId), []);
+
+  cleanup(storage, dbPath, videoFile);
+});
+
+test('AUD-007. fresh QC refusal blocks publication before D-C2, PENDING claim, provider, lifecycle transition and retry budget', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+  assert.equal(verifyGate2Pass(storage, contentVersionId).authorizing, true, 'control: Gate 2 PASS is authorizing');
+
+  // D-C2 is deliberately GRANTED, so the only possible refusal is the
+  // fresh publication QC check inserted after Gate 2 and before D-C2.
+  const adapter = new ForbiddenAdapter();
+  const result = await withLiveAuthorized([`publish:mock:${contentVersionId}`], () =>
+    runPublication({
+      storage, contentBriefId, provider: 'mock', adapter,
+      videoQcOptions: { runQc: failingQcGate() }
+    })
+  );
+
+  assert.equal(result.outcome, 'VIDEO_QC_NOT_AUTHORIZING');
+  assert.match(result.reason, /VIDEO_QC_FAILED/);
+  assert.equal(result.publication, null);
+  assert.equal(adapter.calls.length, 0, 'provider adapter must never be invoked');
+  assert.equal(count(storage, 'SELECT COUNT(*) n FROM publications'), 0, 'no PENDING claim was created');
+  assert.equal(
+    storage.get('SELECT state FROM content_versions WHERE id = ?', [contentVersionId]).state,
+    'FINAL_COMPLIANCE',
+    'lifecycle state was not transitioned'
+  );
+  assert.equal(
+    storage.get(`SELECT id FROM decision_log WHERE decision = 'AUTHORIZATION_GRANTED' AND subject_id = ?`, [contentVersionId]),
+    undefined,
+    'D-C2 authorization was never reached'
+  );
+  assert.ok(
+    storage.get(`SELECT id FROM decision_log WHERE decision = 'VIDEO_QC_NOT_AUTHORIZING' AND subject_id = ?`, [contentVersionId]),
+    'the QC refusal is durably recorded'
+  );
+  assert.deepEqual(publicationRetryRows(storage, contentVersionId), [], 'no retry budget was consumed');
 
   cleanup(storage, dbPath, videoFile);
 });

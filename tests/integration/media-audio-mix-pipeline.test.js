@@ -9,13 +9,20 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runProduction } from '../../src/production/pipeline.js';
 import { runMediaProduction, runShortFormProduction } from '../../src/media/pipeline.js';
 import { sha256File } from '../../src/media/artifactStore.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
 import { writeMusicWav, decodeMono, toneLevelDb, MUSIC_HZ } from '../helpers/audioSignals.js';
+
+// WP0: finish stays ON here because this suite asserts the finishing pass delivers stereo ("finishing delivers stereo").
+// Motion and QC are orthogonal to what this suite verifies (audio mix, channels, render spec, checksums) and
+// are covered by their own dedicated unit suites; disable them to reduce redundant FFmpeg work. D and L still
+// render long+short form with the finishing pass and keep a 300s per-test timeout.
+process.env.VIDEO_QC = 'off';
+process.env.KEN_BURNS_MOTION = 'off';
 
 // Ken Burns motion through the REAL pipeline: Production MVP -> runMediaProduction
 // (actual narration + FFmpeg + FFprobe) -> persisted media_artifacts row -> Gate 2 -> publication.
@@ -151,7 +158,7 @@ test('B/J. music asset + narration through the real pipeline: mixed stereo artif
   ctx.cleanup();
 });
 
-test('D. determinism through the pipeline: two independent runs record identical music/ducking configuration', async () => {
+test('D. determinism through the pipeline: two independent runs record identical music/ducking configuration', { timeout: 300000 }, async () => {
   const one = await setup({ music: {} });
   const two = await setup({ music: {} });
   const s1 = JSON.parse(run(one).mediaArtifact.render_spec_json).music;
@@ -222,7 +229,7 @@ test('K. rights regression: audio mixing cannot bypass the rights gate -- UNVERI
   mixed.cleanup();
 });
 
-test('L. Gate 2 regression: a music-mixed artifact is bound by id + checksum, publishes exactly that file, and tampering after PASS blocks', async () => {
+test('L. Gate 2 regression: a music-mixed artifact is bound by id + checksum, publishes exactly that file, and tampering after PASS blocks', { timeout: 300000 }, async () => {
   const ctx = await setup({ music: {} });
   const long = run(ctx);
   assert.equal(long.outcome, 'RENDERED');

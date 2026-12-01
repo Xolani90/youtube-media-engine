@@ -70,6 +70,14 @@ export async function runVideoQc(file, { profile = 'long_form', skipDecode = fal
     ...d, severity: ESCALATE_TO_ERROR.has(d.id) ? 'error' : d.severity
   }));
 
+  // Defence in depth: a required audio analysis that did not complete is
+  // blocking even if a future/older vidlint report carries only the error
+  // metric and forgets the matching defect.
+  const audioError = report.metrics?.audio?.error;
+  if (audioError && !defects.some((d) => d.id === 'audio-analysis-failed')) {
+    defects.push(mkDefect('audio-analysis-failed', 'error', `required audio analysis failed: ${audioError}`, { error: String(audioError) }));
+  }
+
   const v = report.media?.video;
   const dur = report.media?.durationSeconds;
   if (v?.width && v?.height) {

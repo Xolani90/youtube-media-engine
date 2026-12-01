@@ -39,7 +39,10 @@ export const OUTCOME = Object.freeze({
   // Format selection (formatSelection.js) decided the short-form derivative is
   // not part of this item's delivery: a normal, completed outcome of the
   // short-form stage, not a failure.
-  SHORT_FORM_NOT_SELECTED: 'SHORT_FORM_NOT_SELECTED'
+  SHORT_FORM_NOT_SELECTED: 'SHORT_FORM_NOT_SELECTED',
+  // Format selection found sufficient data to decide that neither delivery
+  // format meets minimums; the item is held for review, not retried as a render failure.
+  FORMAT_REVIEW_REQUIRED: 'FORMAT_REVIEW_REQUIRED'
 });
 
 export const DECISION_LOG_DECISION = Object.freeze({
@@ -69,7 +72,8 @@ export const DECISION_LOG_DECISION = Object.freeze({
   // Blocking post-render video QC (videoQcGate.js): a blocked render is never promoted; warnings are evidence only.
   VIDEO_QC_BLOCKED: 'VIDEO_QC_BLOCKED',
   VIDEO_QC_RECORDED: 'VIDEO_QC_RECORDED',
-  VIDEO_QC_NOT_RECORDED: 'VIDEO_QC_NOT_RECORDED'
+  VIDEO_QC_NOT_RECORDED: 'VIDEO_QC_NOT_RECORDED',
+  VIDEO_QC_DISABLED: 'VIDEO_QC_DISABLED'
 });
 
 // Asset types the renderer will display as a visual frame. Deliberately

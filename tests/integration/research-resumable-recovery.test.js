@@ -92,7 +92,8 @@ test('classification: structured fields only; transient / infrastructure / uncla
   for (const status of [401, 402, 403]) assert.equal(classifyFailureDetail({ status }), NATURE.INFRASTRUCTURE);
   assert.equal(classifyFailureDetail({ status: 418 }), NATURE.UNCLASSIFIED);
   assert.equal(classifyFailureDetail({ code: 'NO_USABLE_PROVIDER' }), NATURE.INFRASTRUCTURE);
-  assert.equal(classifyFailureDetail({ name: 'AbortError' }), NATURE.TRANSIENT);
+  // A bare AbortError is a cancellation (the Gemini adapter's own timeout aborts with a named TimeoutError).
+  assert.equal(classifyFailureDetail({ name: 'AbortError' }), NATURE.UNCLASSIFIED);
   assert.equal(classifyFailureDetail({ name: 'TimeoutError' }), NATURE.TRANSIENT);
   assert.equal(classifyFailureDetail({ causeCode: 'ECONNRESET' }), NATURE.TRANSIENT);
   assert.equal(classifyFailureDetail({ causeCode: 'UND_ERR_CONNECT_TIMEOUT' }), NATURE.TRANSIENT);

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { PublicationProvider } from '../PublicationProvider.js';
-import { PUBLICATION_RESULT_STATUS } from '../constants.js';
+import { PUBLICATION_RESULT_STATUS, CREDENTIAL_SCOPE, D6_INELIGIBLE_CANDIDATE } from '../constants.js';
 
 // The only privacy_level values this adapter will ever send (TikTok
 // Content Posting API's post_info.privacy_level). Anything else fails
@@ -118,7 +118,9 @@ export class TikTokAdapter extends PublicationProvider {
         status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE,
         provider: this.id,
         errorClass: 'CREDENTIALS_UNAVAILABLE',
-        retryable: false
+        credentialScope: this._credentialScopeFromError(err),
+        retryable: false,
+        d6: D6_INELIGIBLE_CANDIDATE
       };
     }
 
@@ -127,7 +129,10 @@ export class TikTokAdapter extends PublicationProvider {
         status: PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE,
         provider: this.id,
         errorClass: 'MEDIA_FILE_MISSING',
-        retryable: false
+        credentialScope: null,
+        retryable: false,
+        d6: D6_INELIGIBLE_CANDIDATE,
+        raw: { artifactPath: request.mediaFilePath }
       };
     }
 
@@ -162,7 +167,9 @@ export class TikTokAdapter extends PublicationProvider {
   async _getAccessToken() {
     const { clientKey, clientSecret, refreshToken } = this._credentialsProvider();
     if (!clientKey || !clientSecret || !refreshToken) {
-      throw new Error('TikTok credentials are not configured.');
+      const err = new Error('TikTok credentials are not configured.');
+      err.credentialScope = CREDENTIAL_SCOPE.LOCAL_CONFIG;
+      throw err;
     }
     const res = await this._fetch('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST',
@@ -175,13 +182,27 @@ export class TikTokAdapter extends PublicationProvider {
       }).toString()
     });
     if (!res.ok) {
-      throw new Error(`token_refresh_failed_${res.status}`);
+      // Scope intentionally unknown: an unsuccessful HTTP response alone does
+      // not establish provider authentication failure.
+      const err = new Error(`token_refresh_failed_${res.status}`);
+      throw err;
     }
     const body = await res.json();
     if (!body.access_token) {
-      throw new Error('token_refresh_missing_access_token');
+      // Scope intentionally unknown: a 2xx response without access_token does
+      // not establish provider authentication failure.
+      const err = new Error('token_refresh_missing_access_token');
+      throw err;
     }
     return body.access_token;
+  }
+
+  _credentialScopeFromError(err) {
+    if (err?.credentialScope === CREDENTIAL_SCOPE.LOCAL_CONFIG) return CREDENTIAL_SCOPE.LOCAL_CONFIG;
+    if (err?.credentialScope === CREDENTIAL_SCOPE.PROVIDER_AUTH) return CREDENTIAL_SCOPE.PROVIDER_AUTH;
+    // Preserve only explicit structured scope. Absent/invalid/unknown origin is
+    // returned as null; it is never inferred from message text, status, or names.
+    return null;
   }
 
   async _initUpload({ accessToken, request, privacyLevel, videoSize }) {

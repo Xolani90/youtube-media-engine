@@ -12,7 +12,7 @@ import { checkEdgeClipping, checkSafeArea } from "./checks/layout.mjs";
 import { checkMeta } from "./checks/meta.mjs";
 import { checkBlank, checkFlash, checkFreeze, checkPacing, findFreezeRuns } from "./checks/temporal.mjs";
 import { resolveConfig } from "./config.mjs";
-import { countBySeverity, sortDefects } from "./defects.mjs";
+import { countBySeverity, defect, sortDefects } from "./defects.mjs";
 import { probeMedia } from "./probe.mjs";
 import { VidlintError } from "./errors.mjs";
 
@@ -62,13 +62,29 @@ export async function lint(input, options = {}) {
   progress("audio");
   let speechIntervals = null;
   try {
-    const audio = await analyzeAudio({ input, config, meta });
+    const audio = await analyzeAudio({
+      input, config, meta,
+      runner: options.audioRunner,
+      timeoutMs: options.audioTimeoutMs,
+    });
     defects.push(...audio.defects);
     metrics.audio = audio.metrics;
     speechIntervals = audio.speechIntervals;
   } catch (err) {
-    if (!(err instanceof VidlintError) || err.code !== "FFMPEG_FAILED") throw err;
-    metrics.audio = { error: String(err.message) };
+    // A failed *required* analysis is not a pass. Keep the diagnostic metric and
+    // add an error-severity defect so summary.passed is false and every consumer
+    // (including the blocking QC gate) refuses the render.
+    if (!(err instanceof VidlintError) || (err.code !== "FFMPEG_FAILED" && err.code !== "FFMPEG_TIMEOUT")) throw err;
+    const message = String(err.message);
+    metrics.audio = { error: message };
+    defects.push(defect({
+      id: "audio-analysis-failed",
+      severity: "error",
+      title: "Audio analysis failed",
+      message,
+      evidence: { errorCode: err.code },
+      hint: "Required audio analysis did not complete. The report cannot be treated as a pass.",
+    }));
   }
 
   // ---- temporal -----------------------------------------------------------

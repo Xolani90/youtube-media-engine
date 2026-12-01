@@ -87,7 +87,7 @@ async function provisionAdditionalScenes({ storage, repo, provider, contentVersi
       try {
         result = await provider.acquireVisualAsset({
           query: q, assetTypes: [...VISUAL_ASSET_TYPES],
-          ...(gate ? { screenHit: buildHitScreen({ sceneText: scene.text ?? '', query: q, excludeOrigins: attachedOrigins }) } : {})
+          ...(gate ? { screenHit: buildHitScreen({ sceneText: scene.text ?? '', query: q, intent: scene.intent, excludeOrigins: attachedOrigins }) } : {})
         });
       } catch (err) {
         skipReason = 'provider_threw'; continue;
@@ -310,7 +310,7 @@ export async function runAssetProvisioning({ storage, contentBriefId, provider, 
   try {
     result = await provider.acquireVisualAsset({
       query: primaryQuery, assetTypes: [...VISUAL_ASSET_TYPES],
-      ...(resolveCandidateGateEnabled() ? { screenHit: buildHitScreen({ sceneText: scenePlan[0]?.text ?? '', query: primaryQuery }) } : {})
+      ...(resolveCandidateGateEnabled() ? { screenHit: buildHitScreen({ sceneText: scenePlan[0]?.text ?? '', query: primaryQuery, intent: scenePlan[0]?.intent }) } : {})
     });
   } catch (err) {
     // A provider THROW is not a provider result: the in-repo provider never
@@ -374,7 +374,7 @@ export async function runAssetProvisioning({ storage, contentBriefId, provider, 
       try {
         again = await provider.acquireVisualAsset({
           query: q, assetTypes: [...VISUAL_ASSET_TYPES],
-          ...(resolveCandidateGateEnabled() ? { screenHit: buildHitScreen({ sceneText, query: q, excludeOrigins: rejectedOrigins }) } : {})
+          ...(resolveCandidateGateEnabled() ? { screenHit: buildHitScreen({ sceneText, query: q, intent: scenePlan[0]?.intent, excludeOrigins: rejectedOrigins }) } : {})
         });
       } catch { continue; }
       if (!again || isAssetAcquisitionFailure(again) || !validateAcquiredAsset(again).valid) continue;

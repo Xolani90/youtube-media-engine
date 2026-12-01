@@ -8,7 +8,7 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runAutonomousOperation } from '../../src/autonomous/runner.js';
 import { runProduction } from '../../src/production/pipeline.js';
 import { passGate2 } from '../helpers/gate2.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc as runPublication } from '../helpers/publication-qc.js';
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS, publicationActionId } from '../../src/publication/constants.js';
 import { isQuarantined } from '../../src/state/StageRetryPolicy.js';
@@ -336,5 +336,5 @@ test('run-local pacing set is invocation-scoped: not exported, not persisted, no
   assert.equal(retryMigrations.at(-1), '0017_generalize_stage_retry_identity.sql', 'no stage-retry/pacing migration beyond 0017 was added');
   // The current latest migration overall is pinned by name and deliberately
   // acknowledged (ADR-0032 Gate 2 added 0018 and 0019; ADR-0034 added 0021).
-  assert.equal(migrations.at(-1), '0033_analytics_audience_snapshots.sql', 'current latest migration (update this deliberately when one is added)');
+  assert.equal(migrations.at(-1), '0038_publication_snapshots_and_attempt_history.sql', 'current latest migration (update this deliberately when one is added)');
 });

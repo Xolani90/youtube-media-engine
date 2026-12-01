@@ -1,11 +1,27 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PUBLICATION_STAGE, PUBLICATION_STATUS, PUBLICATION_RESULT_STATUS, OUTCOME, DECISION_LOG_DECISION, THUMBNAIL_STATUS, publicationActionId, VISIBILITY_MISMATCH_FAILURE_REASON, REQUESTED_VISIBILITY_PUBLIC, publicationTargetForProvider } from './constants.js';
+import {
+  PUBLICATION_STAGE,
+  PUBLICATION_STATUS,
+  OWNERSHIP_STATE,
+  PUBLICATION_RESULT_STATUS,
+  OUTCOME,
+  DECISION_LOG_DECISION,
+  THUMBNAIL_STATUS,
+  publicationActionId,
+  VISIBILITY_MISMATCH_FAILURE_REASON,
+  REQUESTED_VISIBILITY_PUBLIC,
+  publicationTargetForProvider,
+  D6_INELIGIBLE_CANDIDATE,
+  createD6CandidateMetadata,
+  isD6ExcludedLocalFailure
+} from './constants.js';
 import { generateThumbnail } from '../media/thumbnail.js';
 import { resolveThumbnailStyle, pickThumbnailImage, generateThumbnailFromImage } from '../media/thumbnailPhoto.js';
 import { finalizeArtifact, sha256File } from '../media/artifactStore.js';
 import { resolveMediaForPublication } from './eligibility.js';
+import { verifyPublicationVideoQc } from './videoQc.js';
 import { buildPublicationRequest } from './PublicationRequest.js';
 import { resolveProvider } from './providerRegistry.js';
 import { assertExternalActionAllowed, SideEffectDeniedError } from '../state/SideEffectAuthorization.js';
@@ -15,6 +31,7 @@ import { Gate2PolicyLoadError } from '../compliance/policy.js';
 import { InvalidPublicationMetadataError } from './metadataValidation.js';
 import { AssetProvenanceRepository } from '../state/AssetProvenance.js';
 import { isQuarantined, recordFailedAttempt, RETRY_STAGE } from '../state/StageRetryPolicy.js';
+import { createPublicationSnapshot } from './snapshotStore.js';
 
 /** Same shape/discipline as every other stage's local logDecision helper. */
 function logDecision(storage, { runId = null, subjectType, subjectId, decision, reason, resultingState = null }, nowISO = () => new Date().toISOString()) {
@@ -42,6 +59,80 @@ function isVisibilityMismatchRow(row) {
 
 function visibilityMismatchResult(row, reason = 'previously_visibility_mismatch_not_auto_retried') {
   return { outcome: OUTCOME.VISIBILITY_MISMATCH, reason, publication: row };
+}
+
+/**
+ * AUD-008 Stage 1 (WS1): durable attempt ownership primitives.
+ *
+ * owner_token is the authority to write this attempt, execution_token is
+ * scoped to one adapter invocation, attempt_token identifies the attempt
+ * across claim/reclaim cycles, and state_version is the CAS token. None of
+ * these is derived from provider_state_json.
+ */
+function createOwnershipTokens() {
+  return {
+    attemptToken: crypto.randomUUID(),
+    ownerToken: crypto.randomUUID(),
+    executionToken: crypto.randomUUID()
+  };
+}
+
+const ACTIVE_OWNERSHIP_CAS = `status = '${PUBLICATION_STATUS.PENDING}'
+  AND owner_token = ?
+  AND execution_token = ?
+  AND attempt_token = ?
+  AND state_version = ?
+  AND ownership_state = '${OWNERSHIP_STATE.ACTIVE}'`;
+
+function isUnownedLegacyPending(row) {
+  return row?.status === PUBLICATION_STATUS.PENDING
+    && row.owner_token == null
+    && row.ownership_state == null
+    && Number(row.state_version ?? 0) === 0;
+}
+
+function hasActiveOwnership(row) {
+  return Boolean(
+    row?.owner_token
+    && row?.execution_token
+    && row?.attempt_token
+    && row?.ownership_state === OWNERSHIP_STATE.ACTIVE
+  );
+}
+
+function staleOwnershipWrite(storage, { contentVersionId, publicationId, runId, reason, nowISO }) {
+  const row = publicationId
+    ? storage.get('SELECT * FROM publications WHERE id = ?', [publicationId])
+    : null;
+  logDecision(storage, {
+    runId,
+    subjectType: 'content_version',
+    subjectId: contentVersionId,
+    decision: DECISION_LOG_DECISION.STALE_OWNER_WRITE_REJECTED,
+    reason
+  }, nowISO);
+  return { outcome: OUTCOME.STALE_OWNER_WRITE_REJECTED, reason, publication: row };
+}
+
+/** Diagnoses a failed ownership CAS without ever logging token values. */
+function diagnoseOwnershipCasFailure(storage, claim, expectedVersion) {
+  const row = storage.get(
+    `SELECT status, owner_token, execution_token, attempt_token, state_version, ownership_state
+       FROM publications WHERE id = ?`,
+    [claim.publicationId]
+  );
+  if (!row) return 'publication_missing';
+  if (row.status !== PUBLICATION_STATUS.PENDING) return `status_${String(row.status).toLowerCase()}`;
+  if (row.ownership_state !== OWNERSHIP_STATE.ACTIVE) return `ownership_state_${String(row.ownership_state ?? 'null').toLowerCase()}`;
+  if (row.owner_token !== claim.ownerToken) return 'owner_token_changed';
+  if (row.execution_token !== claim.executionToken) return 'execution_token_changed';
+  if (row.attempt_token !== claim.attemptToken) return 'attempt_token_changed';
+  if (Number(row.state_version) !== Number(expectedVersion)) return 'state_version_changed';
+  return 'cas_failed';
+}
+
+function staleOwnershipWriteReason(storage, claim, expectedVersion, operation) {
+  return `${operation}_${diagnoseOwnershipCasFailure(storage, claim, expectedVersion)}`;
 }
 
 /**
@@ -128,7 +219,10 @@ function ensureThumbnailArtifact(storage, { mediaArtifact, title, runId, nowISO 
  *
  * @returns {object} the current (possibly freshly updated) publications row
  */
-async function attemptThumbnailUpload(storage, { publication, mediaArtifact, contentVersion, provider, adapter, action, mode, runId, nowISO }) {
+async function attemptThumbnailUpload(storage, {
+  publication, mediaArtifact, contentVersion, provider, adapter, action, mode, runId, nowISO,
+  videoQcOptions = {}
+}) {
   if (!mediaArtifact?.thumbnail_path || !fs.existsSync(mediaArtifact.thumbnail_path)) {
     return publication;
   }
@@ -142,6 +236,65 @@ async function attemptThumbnailUpload(storage, { publication, mediaArtifact, con
     // Defensive only: this function is only ever called once the video
     // is confirmed PUBLISHED, at which point provider_item_id is always
     // set. Nothing to upload a thumbnail against without it.
+    return publication;
+  }
+
+  // ADR-0032 A3: the Gate 2 publication boundary applies to this external
+  // call too. The PUBLISHED-row retry path (runPublication step 3) never
+  // reaches step 4.7, so the PASS is re-verified here, fresh, before D-C2
+  // and before anything is written or sent. A refusal leaves
+  // thumbnail_status exactly as it is (like a D-C2 denial below) so a later
+  // run with a currently valid PASS can still retry.
+  let gate2;
+  try {
+    gate2 = verifyGate2Pass(storage, contentVersion.id);
+  } catch (err) {
+    if (!(err instanceof Gate2PolicyLoadError)) throw err;
+    gate2 = { authorizing: false, reason: `GATE2_POLICY_LOAD_FAILURE_${err.code}` };
+  }
+  if (!gate2.authorizing) {
+    logDecision(storage, {
+      runId, subjectType: 'content_version', subjectId: contentVersion.id,
+      decision: DECISION_LOG_DECISION.THUMBNAIL_GATE2_NOT_AUTHORIZING,
+      reason: `thumbnail_gate2_non_authorizing_${gate2.reason}${gate2.detail ? `_${gate2.detail}` : ''}`
+    }, nowISO);
+    return publication;
+  }
+
+  // AUD-007: the thumbnail upload is a second external action against the
+  // already-published item. It gets its own fresh enforce-mode QC against the
+  // exact media artifact this provider target publishes, before D-C2 and
+  // before publishThumbnail(). A refusal leaves thumbnail_status untouched so
+  // a later run with valid QC can still retry.
+  const thumbnailQc = verifyPublicationVideoQc({
+    storage,
+    contentVersionId: contentVersion.id,
+    provider,
+    target: publicationTargetForProvider(provider),
+    mediaArtifact,
+    mediaArtifactId: mediaArtifact.id,
+    runId,
+    subjectType: 'content_version',
+    subjectId: contentVersion.id,
+    nowISO,
+    ...videoQcOptions
+  });
+  let thumbnailBoundaryHash = null;
+  if (thumbnailQc.authorizing) {
+    try { thumbnailBoundaryHash = sha256File(mediaArtifact.artifact_path); } catch { /* refused below */ }
+  }
+  if (
+    !thumbnailQc.authorizing
+    || !thumbnailQc.artifact
+    || thumbnailQc.artifact.artifactPath !== mediaArtifact.artifact_path
+    || thumbnailBoundaryHash !== thumbnailQc.analysedSha256
+    || thumbnailBoundaryHash !== mediaArtifact.artifact_checksum
+  ) {
+    logDecision(storage, {
+      runId, subjectType: 'content_version', subjectId: contentVersion.id,
+      decision: DECISION_LOG_DECISION.THUMBNAIL_VIDEO_QC_NOT_AUTHORIZING,
+      reason: `thumbnail_video_qc_non_authorizing_${thumbnailQc.reason ?? 'BOUNDARY_HASH_MISMATCH'}${thumbnailQc.detail ? `_${thumbnailQc.detail}` : ''}`
+    }, nowISO);
     return publication;
   }
 
@@ -246,7 +399,9 @@ export async function runPublication({
   adapter = resolveProvider(provider),
   requestedPublishAt = null,
   runId = null,
-  mode
+  mode,
+  videoQcOptions = {},
+  snapshotRoot: snapshotRootOverride = null
 }) {
   const nowISO = () => new Date().toISOString();
 
@@ -322,7 +477,8 @@ export async function runPublication({
     const thumbnailAction = publicationActionId(provider, contentVersion.id);
     const updated = await attemptThumbnailUpload(storage, {
       publication: existing, mediaArtifact, contentVersion, provider, adapter,
-      action: thumbnailAction, mode, runId, nowISO
+      action: thumbnailAction, mode, runId, nowISO,
+      videoQcOptions
     });
     return { outcome: OUTCOME.ALREADY_PUBLISHED, publication: updated };
   }
@@ -336,19 +492,40 @@ export async function runPublication({
   if (isVisibilityMismatchRow(existing)) {
     return visibilityMismatchResult(existing);
   }
-  if (existing?.status === PUBLICATION_STATUS.PENDING && !existing.provider_state_json) {
+  if (existing?.status === PUBLICATION_STATUS.PENDING) {
+    // AUD-008 Stage 1: PENDING is never a fresh-attempt signal. A row with
+    // durable active ownership is protected from this invocation. A legacy
+    // row without ownership metadata is protected too: it may be marked
+    // AMBIGUOUS (fail closed), but no adapter call, ownership backfill or
+    // provider-session replacement may follow.
+    if (!isUnownedLegacyPending(existing)) {
+      return {
+        outcome: OUTCOME.AMBIGUOUS,
+        reason: hasActiveOwnership(existing) ? 'active_owner_protected' : 'legacy_pending_unowned',
+        publication: existing
+      };
+    }
+
+    const legacyReason = existing.provider_state_json
+      ? 'legacy_pending_unowned_no_reentry'
+      : 'interrupted_prior_attempt';
     const interrupted = storage.transaction(() => {
       storage.run(
-        `UPDATE publications SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'`,
-        [PUBLICATION_STATUS.AMBIGUOUS, JSON.stringify({ note: 'interrupted_prior_attempt' }), nowISO(), existing.id]
+        `UPDATE publications
+            SET status = ?, result_json = ?, state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND status = 'PENDING'
+            AND owner_token IS NULL AND execution_token IS NULL
+            AND attempt_token IS NULL
+            AND ownership_state IS NULL AND state_version = 0`,
+        [PUBLICATION_STATUS.AMBIGUOUS, JSON.stringify({ note: legacyReason }), nowISO(), existing.id]
       );
       return storage.get('SELECT * FROM publications WHERE id = ?', [existing.id]);
     });
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
-      decision: DECISION_LOG_DECISION.INTERRUPTED_ATTEMPT, reason: `publication_${existing.id}_interrupted`
+      decision: DECISION_LOG_DECISION.INTERRUPTED_ATTEMPT, reason: `publication_${existing.id}_${legacyReason}`
     }, nowISO);
-    return { outcome: OUTCOME.AMBIGUOUS, reason: 'interrupted_prior_attempt', publication: interrupted };
+    return { outcome: OUTCOME.AMBIGUOUS, reason: legacyReason, publication: interrupted };
   }
 
   // --- 3.5. Bounded-retry governance: a quarantined (FAILED-cap-exhausted)
@@ -430,6 +607,82 @@ export async function runPublication({
     return { outcome: OUTCOME.GATE2_NOT_AUTHORIZING, reason: gate2.reason, publication: null };
   }
 
+  // --- 4.75. SHORT_FORM artifact binding. Gate 2 PASS verification above
+  // covers the long-form artifact; a SHORT_FORM provider uploads a different
+  // file, so that exact file must be the artifact bound into the PASS and must
+  // re-hash to the bound checksum. It is kept ahead of AUD-007 QC (and D-C2)
+  // so an already-invalidated short-form binding retains its existing Gate 2
+  // refusal contract; failure still leaves nothing claimed, no authorization
+  // granted and the adapter unreached. ---
+  if (target === 'SHORT_FORM') {
+    const sfBinding = verifyShortFormBinding(storage, {
+      contentVersionId: contentVersion.id,
+      record: gate2.record,
+      resolvedShortFormId: mediaArtifact.short_form_media_artifact_id ?? null,
+      mediaFilePath: mediaArtifact.artifact_path
+    });
+    if (!sfBinding.authorizing) {
+      logDecision(storage, {
+        runId, subjectType: 'content_version', subjectId: contentVersion.id,
+        decision: DECISION_LOG_DECISION.GATE2_NOT_AUTHORIZING,
+        reason: `gate2_short_form_binding_non_authorizing_${sfBinding.reason}`
+      }, nowISO);
+      return { outcome: OUTCOME.GATE2_NOT_AUTHORIZING, reason: sfBinding.reason, publication: null };
+    }
+  }
+
+  // --- 4.8. AUD-007 mandatory publication QC. Gate 2 proves compliance
+  // identity, not video quality. A fresh enforce-mode QC run is therefore
+  // performed here against the exact artifact this provider target will
+  // upload, before D-C2 authorization, the durable claim and the provider
+  // call. The verifier forces enforce mode, re-hashes the exact bytes, and
+  // binds them to the resolved database artifact checksum. Nothing here
+  // consumes retry budget, changes lifecycle state or trusts an old report. ---
+  const publicationQc = verifyPublicationVideoQc({
+    storage,
+    contentVersionId: contentVersion.id,
+    provider,
+    target,
+    mediaArtifact,
+    mediaArtifactId: mediaArtifact.id,
+    runId,
+    subjectType: 'content_version',
+    subjectId: contentVersion.id,
+    nowISO,
+    ...videoQcOptions
+  });
+
+  // Final independent boundary hash, immediately before D-C2, closes the
+  // window between the verifier's post-QC rehash and authorization. A file
+  // changed here can no longer be authorized.
+  let boundaryHash = null;
+  if (publicationQc.authorizing) {
+    try { boundaryHash = sha256File(mediaArtifact.artifact_path); } catch { /* refused below */ }
+  }
+  if (
+    !publicationQc.authorizing
+    || !publicationQc.artifact
+    || publicationQc.artifact.artifactPath !== mediaArtifact.artifact_path
+    || boundaryHash !== publicationQc.analysedSha256
+    || boundaryHash !== mediaArtifact.artifact_checksum
+  ) {
+    // The central verifier already logged a refusal when it did not
+    // authorize. Only a boundary-hash change AFTER that successful decision
+    // needs its own log here.
+    if (publicationQc.authorizing) {
+      logDecision(storage, {
+        runId, subjectType: 'content_version', subjectId: contentVersion.id,
+        decision: DECISION_LOG_DECISION.VIDEO_QC_NOT_AUTHORIZING,
+        reason: `publication_video_qc_boundary_hash_mismatch_${path.basename(mediaArtifact.artifact_path)}`
+      }, nowISO);
+    }
+    return {
+      outcome: OUTCOME.VIDEO_QC_NOT_AUTHORIZING,
+      reason: publicationQc.reason ?? 'BOUNDARY_HASH_MISMATCH',
+      publication: null
+    };
+  }
+
   // --- 5. D-C2 external side-effect authorization. Checked immediately
   // before the external action, never cached, and identifies exactly
   // this content_version's publish action (see
@@ -467,6 +720,51 @@ export async function runPublication({
     reason: `authorization_grant_${grant.grant}_action_${action}_requested_visibility_${grant.requestedVisibility ?? 'provider_default'}`
   }, nowISO);
 
+  // --- 5.5. AUD-008 Stage 2C: create and independently verify an
+  // immutable snapshot of the exact approved artifact. This happens after
+  // all approval, rights, Gate 2, QC and D-C2 checks, but before any
+  // durable attempt claim or provider call. The adapter will receive this
+  // snapshot path, never the original mutable artifact path. ---
+  const snapshotSourceArtifactId = target === 'SHORT_FORM'
+    ? mediaArtifact.short_form_media_artifact_id
+    : mediaArtifact.id;
+  const snapshotApprovedArtifact = {
+    id: snapshotSourceArtifactId,
+    content_version_id: contentVersion.id,
+    target,
+    artifact_path: mediaArtifact.artifact_path,
+    artifact_checksum: mediaArtifact.artifact_checksum
+  };
+  // Snapshot storage lives beside the media-artifacts directory that actually
+  // produced this artifact, not beside the process-global default. Deriving it
+  // from the artifact path keeps injected/rehearsal artifact directories
+  // self-contained (a publication must never write into the repository's
+  // data/ when the caller supplied its own artifactsDir) and still resolves to
+  // `data/publication_snapshots` for the production layout
+  // `<mediaArtifactsDir>/<contentVersionId>/video.mp4`.
+  const mediaArtifactsRoot = path.dirname(path.dirname(mediaArtifact.artifact_path));
+  const snapshotRoot = snapshotRootOverride
+    ?? path.join(path.dirname(mediaArtifactsRoot), 'publication_snapshots');
+  let snapshotResult;
+  try {
+    snapshotResult = createPublicationSnapshot({
+      artifact: snapshotApprovedArtifact,
+      snapshotRoot
+    });
+  } catch (err) {
+    logDecision(storage, {
+      runId, subjectType: 'content_version', subjectId: contentVersion.id,
+      decision: DECISION_LOG_DECISION.STRUCTURAL_FAILURE,
+      reason: `snapshot_creation_failed_${err?.code ?? 'unknown'}`
+    }, nowISO);
+    return { outcome: OUTCOME.STRUCTURAL_FAILURE, reason: `snapshot_creation_failed_${err?.code ?? 'unknown'}`, publication: null };
+  }
+  const snapshotMediaArtifact = {
+    ...mediaArtifact,
+    artifact_path: snapshotResult.snapshotPath,
+    artifact_checksum: snapshotResult.sha256
+  };
+
   // --- 6. Build the provider-neutral request and durably claim this
   // attempt (PENDING row) BEFORE calling the provider, so a crash
   // between here and the provider result is itself detectable as an
@@ -484,7 +782,7 @@ export async function runPublication({
   let request;
   try {
     request = buildPublicationRequest({
-      contentVersion, script, contentBrief, mediaArtifact, assets, requestedPublishAt,
+      contentVersion, script, contentBrief, mediaArtifact: snapshotMediaArtifact, assets, requestedPublishAt,
       requestedVisibility: grant.requestedVisibility
     });
   } catch (err) {
@@ -495,28 +793,6 @@ export async function runPublication({
     }, nowISO);
     return { outcome: OUTCOME.STRUCTURAL_FAILURE, reason: err.message, publication: null };
   }
-  // --- 6.0. SHORT_FORM artifact binding. Gate 2 PASS verification above covers
-  // the long-form artifact; a SHORT_FORM provider uploads a different file, so
-  // that exact file (request.mediaFilePath, the path the adapter will receive)
-  // must be the artifact bound into the PASS and must re-hash to the bound
-  // checksum. Runs before any claim, thumbnail work or adapter call; failure
-  // leaves nothing claimed and the adapter is never reached. ---
-  if (target === 'SHORT_FORM') {
-    const sfBinding = verifyShortFormBinding(storage, {
-      contentVersionId: contentVersion.id,
-      record: gate2.record,
-      resolvedShortFormId: mediaArtifact.short_form_media_artifact_id ?? null,
-      mediaFilePath: request.mediaFilePath
-    });
-    if (!sfBinding.authorizing) {
-      logDecision(storage, {
-        runId, subjectType: 'content_version', subjectId: contentVersion.id,
-        decision: DECISION_LOG_DECISION.GATE2_NOT_AUTHORIZING,
-        reason: `gate2_short_form_binding_non_authorizing_${sfBinding.reason}`
-      }, nowISO);
-      return { outcome: OUTCOME.GATE2_NOT_AUTHORIZING, reason: sfBinding.reason, publication: null };
-    }
-  }
   // Phase 2B: best-effort thumbnail generation, from the SAME
   // already-normalized title just placed on `request` -- never a
   // second, independently-derived title. Idempotent (a no-op once
@@ -526,12 +802,30 @@ export async function runPublication({
 
   const requestJson = JSON.stringify(request);
 
+  const snapshotBinding = {
+    snapshotId: crypto.randomUUID(),
+    contentVersionId: contentVersion.id,
+    target,
+    sourceArtifactId: snapshotSourceArtifactId,
+    snapshotSha256: snapshotResult.sha256,
+    snapshotByteLength: snapshotResult.byteLength,
+    snapshotPath: snapshotResult.snapshotPath,
+    sourceArtifactChecksum: mediaArtifact.artifact_checksum,
+    gate2RecordId: gate2.record?.id ?? null,
+    qcEvidenceJson: JSON.stringify({ analysedSha256: publicationQc.analysedSha256, profile: publicationQc.profile }),
+    rightsEvidenceJson: JSON.stringify({ assets: assets.map((a) => ({ id: a.id, verification_status: a.verification_status })) }),
+    createdAt: nowISO()
+  };
+  // (Thumbnail generation already ran above, before the snapshot binding was
+  // built; the second identical call that used to be here was a duplicate
+  // database read for the same idempotent no-op.)
+
   // Performs the claim attempt (race re-check + INSERT) inside a single
   // transaction, obtaining a fresh SQLite snapshot each time it is
   // invoked. Factored out only so the SQLITE_BUSY_SNAPSHOT recovery
   // path below can perform its one bounded retry as a brand-new
   // transaction without duplicating this body.
-  const attemptClaim = () => storage.transaction(() => {
+  const attemptClaim = (snapshotBinding) => storage.transaction(() => {
     // Re-check for a race: a concurrent run may have already claimed or
     // completed this (content_version, provider) while this run was
     // getting here.
@@ -540,16 +834,11 @@ export async function runPublication({
       [contentVersion.id, provider]
     );
     if (raceExisting) {
-      // A PENDING row with durable provider state is already the claimed
-      // attempt. Re-enter the provider using that state rather than
-      // treating the row as a concurrent race. Provider-specific state
-      // remains opaque to the publication core.
-      if (raceExisting.status === PUBLICATION_STATUS.PENDING && raceExisting.provider_state_json) {
-        return {
-          publicationId: raceExisting.id,
-          providerStateJson: raceExisting.provider_state_json
-        };
-      }
+      // AUD-008 Stage 1: a PENDING row is never re-entered by a new
+      // invocation. It either has a durable active owner or is a protected
+      // legacy row; both are reported as a race/ambiguous outcome below.
+      // Re-entry/resume requires a later stage with provenance and explicit
+      // ownership credentials.
 
       // ADR-0030: a VISIBILITY_MISMATCH FAILED row is deliberately excluded
       // from reclaim (falls through to `raced` below, never flipped to
@@ -566,38 +855,143 @@ export async function runPublication({
         // does: its stale snapshot throws SQLITE_BUSY_SNAPSHOT on this
         // same UPDATE, which the existing recovery path below already
         // handles by re-reading and mapping non-PUBLISHED -> AMBIGUOUS.
+        const ownership = createOwnershipTokens();
+        storage.run(
+          `INSERT INTO publication_snapshots
+             (id, content_version_id, target, long_form_media_artifact_id,
+              short_form_media_artifact_id, snapshot_sha256, snapshot_byte_length,
+              snapshot_path, source_artifact_checksum, gate2_record_id,
+              qc_evidence_json, rights_evidence_json, created_at, schema_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          [snapshotBinding.snapshotId, snapshotBinding.contentVersionId, snapshotBinding.target,
+           target === 'SHORT_FORM' ? null : snapshotBinding.sourceArtifactId,
+           target === 'SHORT_FORM' ? snapshotBinding.sourceArtifactId : null,
+           snapshotBinding.snapshotSha256, snapshotBinding.snapshotByteLength,
+           snapshotBinding.snapshotPath, mediaArtifact.artifact_checksum,
+           snapshotBinding.gate2RecordId, snapshotBinding.qcEvidenceJson,
+           snapshotBinding.rightsEvidenceJson, snapshotBinding.createdAt]
+        );
+        storage.run(
+          `INSERT INTO publication_attempt_snapshots
+             (attempt_token, publication_id, content_version_id, snapshot_id,
+              attempt_number, state_version, created_at, schema_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+          [ownership.attemptToken, raceExisting.id, contentVersion.id,
+           snapshotBinding.snapshotId, raceExisting.attempt_count + 1,
+           raceExisting.state_version + 1, nowISO()]
+        );
         const reclaim = storage.run(
           `UPDATE publications
              SET status = 'PENDING', request_json = ?, provider_state_json = NULL,
-                 attempt_count = attempt_count + 1, updated_at = ?
-           WHERE id = ? AND status = 'FAILED'`,
-          [requestJson, nowISO(), raceExisting.id]
+                 attempt_count = attempt_count + 1, updated_at = ?,
+                  attempt_token = ?, owner_token = ?, execution_token = ?,
+                  ownership_state = '${OWNERSHIP_STATE.ACTIVE}',
+                  state_version = state_version + 1,
+                  snapshot_id = ?, publication_target = ?
+           WHERE id = ? AND status = 'FAILED'
+                            AND (ownership_state IS NULL OR ownership_state = '${OWNERSHIP_STATE.RELEASED}')`,
+          [requestJson, nowISO(), ownership.attemptToken, ownership.ownerToken, ownership.executionToken,
+           snapshotBinding.snapshotId, snapshotBinding.target, raceExisting.id]
         );
         if (reclaim.changes === 1) {
-          return { publicationId: raceExisting.id };
+          const reclaimed = storage.get('SELECT * FROM publications WHERE id = ?', [raceExisting.id]);
+          return {
+            publicationId: raceExisting.id,
+            attemptToken: ownership.attemptToken,
+            ownerToken: ownership.ownerToken,
+            executionToken: ownership.executionToken,
+            stateVersion: reclaimed.state_version
+          };
         }
-        // Defensive fallback only: under SQLite's single-writer
-        // serialization this WHERE guard should never actually miss
-        // inside a transaction that just read the same row, but if it
-        // ever does, treat it like any other claim race rather than
-        // silently proceeding.
+        // The guarded UPDATE matched zero rows AFTER this transaction already
+        // inserted an immutable snapshot row and a durable attempt-history row.
+        // better-sqlite3 commits on any normal return, so returning here would
+        // durably orphan both rows. Throw instead: the transaction rolls back
+        // and the caller maps this to a defined ambiguous outcome.
+        const raceLost = new Error('publication_reclaim_race_lost');
+        raceLost.code = 'PUBLICATION_RECLAIM_RACE_LOST';
+        throw raceLost;
       }
       return { raced: true, existing: raceExisting };
     }
     const publicationId = crypto.randomUUID();
+    const ownership = createOwnershipTokens();
+    storage.run(
+      `INSERT INTO publication_snapshots
+         (id, content_version_id, target, long_form_media_artifact_id,
+          short_form_media_artifact_id, snapshot_sha256, snapshot_byte_length,
+          snapshot_path, source_artifact_checksum, gate2_record_id,
+          qc_evidence_json, rights_evidence_json, created_at, schema_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [snapshotBinding.snapshotId, snapshotBinding.contentVersionId, snapshotBinding.target,
+       target === 'SHORT_FORM' ? null : snapshotBinding.sourceArtifactId,
+       target === 'SHORT_FORM' ? snapshotBinding.sourceArtifactId : null,
+       snapshotBinding.snapshotSha256, snapshotBinding.snapshotByteLength,
+       snapshotBinding.snapshotPath, mediaArtifact.artifact_checksum,
+       snapshotBinding.gate2RecordId, snapshotBinding.qcEvidenceJson,
+       snapshotBinding.rightsEvidenceJson, snapshotBinding.createdAt]
+    );
     storage.run(
       `INSERT INTO publications
-        (id, content_version_id, media_artifact_id, provider, status, request_json, attempt_count, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'PENDING', ?, 1, ?, ?)`,
+        (id, content_version_id, media_artifact_id, provider, status, request_json, attempt_count,
+          created_at, updated_at, snapshot_id, attempt_token, owner_token, execution_token,
+          ownership_state, state_version)
+       VALUES (?, ?, ?, ?, 'PENDING', ?, 0, ?, ?, NULL, NULL, NULL, NULL, NULL, 0)`,
       [publicationId, contentVersion.id, mediaArtifact.id, provider, requestJson, nowISO(), nowISO()]
     );
-    return { publicationId };
+    storage.run(
+      `INSERT INTO publication_attempt_snapshots
+         (attempt_token, publication_id, content_version_id, snapshot_id,
+          attempt_number, state_version, created_at, schema_version)
+       VALUES (?, ?, ?, ?, 1, 1, ?, 1)`,
+      [ownership.attemptToken, publicationId, contentVersion.id, snapshotBinding.snapshotId, nowISO()]
+    );
+    const bound = storage.run(
+      `UPDATE publications
+         SET snapshot_id = ?, publication_target = ?, attempt_token = ?, owner_token = ?,
+             execution_token = ?, ownership_state = '${OWNERSHIP_STATE.ACTIVE}',
+             state_version = 1, attempt_count = 1, updated_at = ?
+       WHERE id = ? AND snapshot_id IS NULL AND attempt_token IS NULL AND attempt_count = 0`,
+      [snapshotBinding.snapshotId, snapshotBinding.target, ownership.attemptToken, ownership.ownerToken,
+       ownership.executionToken, nowISO(), publicationId]
+    );
+    if (bound.changes !== 1) {
+      throw new Error('snapshot_binding_failed');
+    }
+    return {
+       publicationId,
+       attemptToken: ownership.attemptToken,
+       ownerToken: ownership.ownerToken,
+       executionToken: ownership.executionToken,
+       stateVersion: 1
+     };
   });
 
   let claim;
   try {
-    claim = attemptClaim();
+    claim = attemptClaim(snapshotBinding);
   } catch (err) {
+    // A reclaim transaction that inserted its immutable snapshot/attempt rows
+    // but then lost the guarded FAILED->PENDING update must not commit those
+    // orphans. It throws this tagged error; the transaction is already rolled
+    // back, so report the race's current durable state instead.
+    if (err.code === 'PUBLICATION_RECLAIM_RACE_LOST') {
+      const freshRow = storage.get(
+        'SELECT * FROM publications WHERE content_version_id = ? AND provider = ?',
+        [contentVersion.id, provider]
+      );
+      if (freshRow?.status === PUBLICATION_STATUS.PUBLISHED) {
+        return { outcome: OUTCOME.ALREADY_PUBLISHED, publication: freshRow };
+      }
+      if (isVisibilityMismatchRow(freshRow)) {
+        return visibilityMismatchResult(freshRow);
+      }
+      return {
+        outcome: OUTCOME.AMBIGUOUS,
+        reason: 'reclaim_race_lost',
+        publication: freshRow ?? null
+      };
+    }
     // A stale-snapshot conflict on the claim transaction: this
     // connection's deferred-transaction read snapshot (established by
     // the raceExisting SELECT above) predates a commit made elsewhere
@@ -637,7 +1031,7 @@ export async function runPublication({
     // this attempt exactly one more try, as a brand-new transaction
     // (and therefore a fresh snapshot) -- never a general retry loop.
     try {
-      claim = attemptClaim();
+      claim = attemptClaim(snapshotBinding);
     } catch (retryErr) {
       if (retryErr.code !== 'SQLITE_BUSY_SNAPSHOT') {
         throw retryErr;
@@ -662,6 +1056,12 @@ export async function runPublication({
     return { outcome: OUTCOME.AMBIGUOUS, reason: 'concurrent_attempt_in_progress', publication: claim.existing };
   }
 
+  // AUD-008 Stage 1: all subsequent provider-state and terminal writes must
+  // prove the current owner/execution/attempt/version tuple. The version is
+  // advanced locally after every successful provider-state CAS so the same
+  // owner always writes with the latest durably committed value.
+  let currentStateVersion = claim.stateVersion;
+
   // --- 7. Perform the external side effect via the provider adapter.
   // The publication core never inspects YouTube-specific fields on the
   // result -- only the normalized PUBLICATION_RESULT_STATUS contract. ---
@@ -673,17 +1073,25 @@ export async function runPublication({
 
     const saveProviderState = (state) => {
       const serialized = state == null ? null : JSON.stringify(state);
+      const expectedVersion = currentStateVersion;
       const saved = storage.run(
         `UPDATE publications
-            SET provider_state_json = ?, updated_at = ?
-          WHERE id = ? AND status = 'PENDING'`,
-        [serialized, nowISO(), claim.publicationId]
+            SET provider_state_json = ?, state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
+        [serialized, nowISO(), claim.publicationId,
+          claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion]
       );
+      if (saved?.changes === 1) {
+        currentStateVersion = expectedVersion + 1;
+        return;
+      }
       // Persisting state must not silently no-op (e.g. the row was moved out
-      // of PENDING by a concurrent writer): the adapter relies on this being
-      // durable before it sends any media byte. Clearing (null) against a row
-      // that already left PENDING is a legitimate no-op and stays silent.
-      if (serialized !== null && saved?.changes !== 1) {
+      // of PENDING or another owner/version won the CAS): the adapter relies
+      // on this being durable before it sends any media byte. Clearing
+      // (null) against a row that already left PENDING is a legitimate
+      // no-op and stays silent; the later terminal CAS still rejects a
+      // stale owner.
+      if (serialized !== null) {
         throw new Error('provider_state_not_persisted');
       }
     };
@@ -698,58 +1106,135 @@ export async function runPublication({
     // still must not leave the row silently PENDING forever, and we
     // must not guess success or failure, so this is treated as
     // ambiguous and requires reconciliation like any other
-    // undetermined outcome.
+    // undetermined outcome. The write is ownership-CAS guarded: if a
+    // concurrent writer already changed the row, this owner does not
+    // get to overwrite that state.
     const ambiguousResult = { status: PUBLICATION_RESULT_STATUS.AMBIGUOUS, provider, reconciliationInfo: { note: `adapter_threw_${err.message}` } };
-    const row = storage.transaction(() => {
-      storage.run(
-        `UPDATE publications SET status = 'AMBIGUOUS', result_json = ?, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(ambiguousResult), nowISO(), claim.publicationId]
+    const expectedVersion = currentStateVersion;
+    const owned = storage.transaction(() => {
+      const update = storage.run(
+        `UPDATE publications
+            SET status = 'AMBIGUOUS', result_json = ?, state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
+        [JSON.stringify(ambiguousResult), nowISO(), claim.publicationId,
+          claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion]
       );
-      return storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]);
+      if (update.changes !== 1) return { stale: true };
+      return { row: storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]) };
     });
+    if (owned.stale) {
+      return staleOwnershipWrite(storage, {
+        contentVersionId: contentVersion.id,
+        publicationId: claim.publicationId,
+        runId,
+        reason: staleOwnershipWriteReason(storage, claim, expectedVersion, 'adapter_threw_ambiguous_write'),
+        nowISO
+      });
+    }
+    currentStateVersion = expectedVersion + 1;
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.AMBIGUOUS, reason: `adapter_threw_${err.message}`
     }, nowISO);
-    return { outcome: OUTCOME.AMBIGUOUS, reason: err.message, publication: row };
+    return { outcome: OUTCOME.AMBIGUOUS, reason: err.message, publication: owned.row };
   }
 
   // --- 8. Interpret the normalized result and persist accordingly. ---
   if (result.status === PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE) {
+    // R-004/D6: attach additive, fail-closed candidate metadata for primary
+    // publication failures only. This is NOT trusted fatality evidence and it
+    // never changes ADR-0023 accounting. Production approved-kind allowlist is
+    // empty, so eligible is false unless a separately approved kind is present.
+    const d6 = result.d6 && typeof result.d6 === 'object'
+      ? createD6CandidateMetadata(result.d6)
+      : D6_INELIGIBLE_CANDIDATE;
+    result = { ...result, d6: isD6ExcludedLocalFailure(result) ? D6_INELIGIBLE_CANDIDATE : d6 };
+
     // One Publication attempt = one confirmed EXPLICIT_FAILURE persisted as
-    // FAILED. The FAILED update, counter increment and (on the 3rd) the
-    // quarantine record commit together; failure propagates.
-    const { row, retry } = storage.transaction(() => {
-      storage.run(
-        `UPDATE publications SET status = 'FAILED', result_json = ?, failure_reason = ?, provider_state_json = NULL, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(result), result.errorClass ?? 'PROVIDER_FAILURE', nowISO(), claim.publicationId]
+    // FAILED. The FAILED ownership-CAS update, counter increment and (on the
+    // 3rd) the quarantine record commit together; failure propagates. A
+    // stale owner/version cannot consume retry budget or overwrite another
+    // writer's state.
+    const expectedVersion = currentStateVersion;
+    const owned = storage.transaction(() => {
+      const update = storage.run(
+        `UPDATE publications
+            SET status = 'FAILED', result_json = ?, failure_reason = ?, provider_state_json = NULL,
+                ownership_state = '${OWNERSHIP_STATE.RELEASED}', state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
+        [JSON.stringify(result), result.errorClass ?? 'PROVIDER_FAILURE', nowISO(), claim.publicationId,
+          claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion]
       );
+      if (update.changes !== 1) return { stale: true };
       const retryResult = recordFailedAttempt(storage, {
         contentVersionId: contentVersion.id, stage: RETRY_STAGE.PUBLICATION, provider,
         reason: `publication_failed_${result.errorClass ?? 'PROVIDER_FAILURE'}`, runId, nowISO
       });
-      return { row: storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]), retry: retryResult };
+      return {
+        row: storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]),
+        retry: retryResult,
+        stale: false
+      };
     });
+    if (owned.stale) {
+      return staleOwnershipWrite(storage, {
+        contentVersionId: contentVersion.id,
+        publicationId: claim.publicationId,
+        runId,
+        reason: staleOwnershipWriteReason(storage, claim, expectedVersion, 'explicit_failure_write'),
+        nowISO
+      });
+    }
+    currentStateVersion = expectedVersion + 1;
+    const { row, retry } = owned;
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.PROVIDER_FAILURE, reason: `publication_${claim.publicationId}_failed_${result.errorClass}`
     }, nowISO);
-    return { outcome: OUTCOME.PROVIDER_FAILURE, reason: result.errorClass, publication: row, attempt: retry.attempt, quarantined: retry.quarantined };
+    return {
+      outcome: OUTCOME.PROVIDER_FAILURE,
+      reason: result.errorClass,
+      publication: row,
+      attempt: retry.attempt,
+      quarantined: retry.quarantined,
+      // Additive metadata for runner D6 eligibility gate. Not fatal evidence.
+      provider,
+      contentVersionId: contentVersion.id,
+      d6: result.d6
+    };
   }
 
   if (result.status === PUBLICATION_RESULT_STATUS.AMBIGUOUS) {
-    const row = storage.transaction(() => {
-      storage.run(
-        `UPDATE publications SET status = 'AMBIGUOUS', result_json = ?, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(result), nowISO(), claim.publicationId]
+    // AMBIGUOUS is an application outcome, not an ownership release: the
+    // row keeps its ACTIVE owner/execution/attempt tokens so the unresolved
+    // attempt cannot be silently stolen or resumed from provider state.
+    const expectedVersion = currentStateVersion;
+    const owned = storage.transaction(() => {
+      const update = storage.run(
+        `UPDATE publications
+            SET status = 'AMBIGUOUS', result_json = ?, state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
+        [JSON.stringify(result), nowISO(), claim.publicationId,
+          claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion]
       );
-      return storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]);
+      if (update.changes !== 1) return { stale: true };
+      return { row: storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]) };
     });
+    if (owned.stale) {
+      return staleOwnershipWrite(storage, {
+        contentVersionId: contentVersion.id,
+        publicationId: claim.publicationId,
+        runId,
+        reason: staleOwnershipWriteReason(storage, claim, expectedVersion, 'ambiguous_write'),
+        nowISO
+      });
+    }
+    currentStateVersion = expectedVersion + 1;
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.AMBIGUOUS, reason: `publication_${claim.publicationId}_ambiguous`
     }, nowISO);
-    return { outcome: OUTCOME.AMBIGUOUS, publication: row };
+    return { outcome: OUTCOME.AMBIGUOUS, publication: owned.row };
   }
 
   // result.status === SUCCESS: this is the ONLY path that transitions
@@ -776,25 +1261,57 @@ export async function runPublication({
   // not confirmed.
   if (request.requestedVisibility === REQUESTED_VISIBILITY_PUBLIC && result.confirmedVisibility !== REQUESTED_VISIBILITY_PUBLIC) {
     const confirmed = result.confirmedVisibility ?? null;
-    const mismatchRow = storage.transaction(() => {
-      storage.run(
-        `UPDATE publications SET status = 'FAILED', result_json = ?, failure_reason = ?, provider_state_json = NULL, updated_at = ? WHERE id = ?`,
+    const expectedVersion = currentStateVersion;
+    const owned = storage.transaction(() => {
+      const update = storage.run(
+        `UPDATE publications
+            SET status = 'FAILED', result_json = ?, failure_reason = ?, provider_state_json = NULL,
+                ownership_state = '${OWNERSHIP_STATE.RELEASED}', state_version = state_version + 1, updated_at = ?
+          WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
         [
           JSON.stringify({ ...result, visibilityMismatch: { requested: request.requestedVisibility, confirmed } }),
-          VISIBILITY_MISMATCH_FAILURE_REASON, nowISO(), claim.publicationId
+          VISIBILITY_MISMATCH_FAILURE_REASON, nowISO(), claim.publicationId,
+          claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion
         ]
       );
-      return storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]);
+      if (update.changes !== 1) return { stale: true };
+      return { row: storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]) };
     });
+    if (owned.stale) {
+      return staleOwnershipWrite(storage, {
+        contentVersionId: contentVersion.id,
+        publicationId: claim.publicationId,
+        runId,
+        reason: staleOwnershipWriteReason(storage, claim, expectedVersion, 'visibility_mismatch_write'),
+        nowISO
+      });
+    }
+    currentStateVersion = expectedVersion + 1;
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.PROVIDER_FAILURE,
       reason: `publication_${claim.publicationId}_failed_${VISIBILITY_MISMATCH_FAILURE_REASON}_requested_${request.requestedVisibility}_confirmed_${confirmed ?? 'none'}`
     }, nowISO);
-    return { outcome: OUTCOME.VISIBILITY_MISMATCH, reason: VISIBILITY_MISMATCH_FAILURE_REASON, requestedVisibility: request.requestedVisibility, confirmedVisibility: confirmed, publication: mismatchRow };
+    return { outcome: OUTCOME.VISIBILITY_MISMATCH, reason: VISIBILITY_MISMATCH_FAILURE_REASON, requestedVisibility: request.requestedVisibility, confirmedVisibility: confirmed, publication: owned.row };
   }
 
-  const published = storage.transaction(() => {
+  const expectedVersion = currentStateVersion;
+  const publishedResult = storage.transaction(() => {
+    // Ownership CAS is checked FIRST: a confirmed result may only be
+    // recorded by the owner/execution/version that made the attempt. A
+    // stale owner must not transition content state or overwrite another
+    // writer's publication row.
+    const update = storage.run(
+      `UPDATE publications
+          SET status = 'PUBLISHED', provider_item_id = ?, provider_url = ?, result_json = ?, provider_state_json = NULL,
+              ownership_state = '${OWNERSHIP_STATE.RELEASED}', state_version = state_version + 1, updated_at = ?
+        WHERE id = ? AND ${ACTIVE_OWNERSHIP_CAS}`,
+      [result.providerItemId, result.providerUrl ?? null, JSON.stringify(result), nowISO(), claim.publicationId,
+        claim.ownerToken, claim.executionToken, claim.attemptToken, expectedVersion]
+    );
+    if (update.changes !== 1) return { stale: true };
+
+    const row = storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]);
     const cv = storage.get('SELECT * FROM content_versions WHERE id = ?', [contentVersion.id]);
     let resultingState = cv.state;
     // ADR-0032 s16: FINAL_COMPLIANCE -> PUBLISHED is the successful-publication
@@ -809,18 +1326,23 @@ export async function runPublication({
       resultingState = transition(cv.state, 'PUBLISHED');
       storage.run('UPDATE content_versions SET state = ? WHERE id = ?', [resultingState, cv.id]);
     }
-    storage.run(
-      `UPDATE publications
-        SET status = 'PUBLISHED', provider_item_id = ?, provider_url = ?, result_json = ?, provider_state_json = NULL, updated_at = ?
-       WHERE id = ?`,
-      [result.providerItemId, result.providerUrl ?? null, JSON.stringify(result), nowISO(), claim.publicationId]
-    );
     logDecision(storage, {
       runId, subjectType: 'content_version', subjectId: contentVersion.id,
       decision: DECISION_LOG_DECISION.PUBLISHED, reason: `publication_${claim.publicationId}_persisted`, resultingState
     }, nowISO);
-    return storage.get('SELECT * FROM publications WHERE id = ?', [claim.publicationId]);
+    return { row, stale: false };
   });
+  if (publishedResult.stale) {
+    return staleOwnershipWrite(storage, {
+      contentVersionId: contentVersion.id,
+      publicationId: claim.publicationId,
+      runId,
+      reason: staleOwnershipWriteReason(storage, claim, expectedVersion, 'published_write'),
+      nowISO
+    });
+  }
+  currentStateVersion = expectedVersion + 1;
+  const published = publishedResult.row;
 
   // Phase 2B: thumbnail upload only NOW, after the video upload is
   // durably PUBLISHED (a confirmed provider_item_id is on the row) --
@@ -831,7 +1353,8 @@ export async function runPublication({
   // attempt that immediately follows a fresh video upload.
   const withThumbnail = await attemptThumbnailUpload(storage, {
     publication: published, mediaArtifact, contentVersion, provider, adapter,
-    action, mode, runId, nowISO
+    action, mode, runId, nowISO,
+    videoQcOptions
   });
 
   return { outcome: OUTCOME.PUBLISHED, publication: withThumbnail };

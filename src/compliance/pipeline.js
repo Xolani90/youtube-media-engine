@@ -131,6 +131,7 @@ export function runFinalCompliance({ storage, contentBriefId, runId = null }) {
     const record = repo.append({
       contentVersionId: contentVersion.id,
       decision: evaluation.overall,
+      policyId: policy.policyId,
       policyVersion: policy.version,
       ruleIds: policy.ruleIds,
       ruleResults: evaluation.ruleResults,

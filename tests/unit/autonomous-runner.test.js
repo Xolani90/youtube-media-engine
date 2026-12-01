@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { config } from '../../src/config/index.js';
-import { runAutonomousOperation } from '../../src/autonomous/runner.js';
+import { runAutonomousOperation as runAutonomousOperationReal } from '../../src/autonomous/runner.js';
 import {
   selectEligibleResearch,
   selectEligibleBriefs,
@@ -20,7 +20,15 @@ import {
   selectEligiblePublications,
   selectEligibleFinalCompliance
 } from '../../src/autonomous/workSelection.js';
-import { runPublication } from '../../src/publication/pipeline.js';
+import { runPublicationWithQc } from '../helpers/publication-qc.js';
+
+// AUD-007: runner tests use synthetic non-decodable media. Inject a
+// gate-shaped QC PASS into the REAL publication verifier by default; explicit
+// stageFns overrides in individual tests still take precedence.
+const runAutonomousOperation = (deps = {}) => runAutonomousOperationReal({
+  ...deps,
+  stageFns: { publication: runPublicationWithQc, ...(deps.stageFns ?? {}) }
+});
 import { PublicationProvider } from '../../src/publication/PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { AssetSourceProvider } from '../../src/providers/asset/AssetSourceProvider.js';
@@ -930,6 +938,79 @@ test('with authorized_external_actions.json empty, the runner reaching Publicati
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// ADR-0040: UNDECIDED lets an item reach Publication selection, but it must never
+// bypass Gate 2. Each variant builds a Gate-2-passable item, breaks exactly one
+// fact so the REAL evaluator returns the named verdict, and runs the whole runner
+// fully D-C2-authorized in LIVE mode. The provider must never be called.
+for (const variant of [
+  {
+    verdict: 'REVIEW',
+    decisionRow: 'GATE2_REVIEW',
+    // GC-005: absent accepted-generation lineage is missing evidence -> REVIEW (no BLOCK rule fires).
+    break: (storage, seeded) => storage.run("DELETE FROM decision_log WHERE decision = 'ACCEPTED' AND stage IN ('SCRIPT_GENERATION','BRIEF_GENERATION')")
+  },
+  {
+    verdict: 'BLOCK',
+    decisionRow: 'GATE2_BLOCK',
+    // GC-001: stored checksum disagrees with the real bytes on disk -> BLOCK.
+    break: (storage, seeded) => storage.run("UPDATE media_artifacts SET artifact_checksum = 'not-the-real-checksum' WHERE content_version_id = ?", [seeded.contentVersionId])
+  }
+]) {
+  test(`ADR-0040: UNDECIDED + fully D-C2-authorized + real Gate 2 ${variant.verdict} -> never published`, async () => {
+    const { storage, dbPath } = freshStorage();
+    const videoFile = path.join(os.tmpdir(), `autonomous-gate2-${variant.verdict}-${crypto.randomUUID()}.mp4`);
+    fs.writeFileSync(videoFile, 'fake mp4 bytes');
+    const originalPath = config.authorizedExternalActionsPath;
+    const originalMode = config.runMode;
+    const originalAutonomous = config.autonomousEnabled;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonomous-gate2-auth-'));
+    try {
+      await storage.migrate();
+
+      const seeded = seedChainAtState(storage, 'PRODUCED');
+      insertMediaArtifact(storage, seeded.contentVersionId, videoFile);
+      makeGate2Passable(storage, seeded, 'fake mp4 bytes');
+      variant.break(storage, seeded);
+
+      const adapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'mock', providerItemId: 'vid1', providerUrl: 'https://x/vid1' });
+
+      const authPath = path.join(dir, 'authorized.json');
+      fs.writeFileSync(authPath, JSON.stringify([`publish:mock:${seeded.contentVersionId}`])); // D-C2 authorized
+      config.authorizedExternalActionsPath = authPath;
+      config.runMode = 'LIVE';
+      config.autonomousEnabled = true;
+
+      try {
+        await runAutonomousOperation({ storage, publication: { provider: 'mock', adapter } });
+      } finally {
+        config.authorizedExternalActionsPath = originalPath;
+        config.runMode = originalMode;
+        config.autonomousEnabled = originalAutonomous;
+      }
+
+      const format = storage.all(
+        "SELECT decision FROM decision_log WHERE subject_type = 'content_version' AND subject_id = ? AND decision LIKE 'FORMAT_%'",
+        [seeded.contentVersionId]
+      );
+      assert.deepEqual(format.map((r) => r.decision), ['FORMAT_UNDECIDED'], 'fixture must really carry an UNDECIDED format decision');
+      assert.equal(
+        storage.get('SELECT COUNT(*) AS n FROM decision_log WHERE subject_id = ? AND decision = ?', [seeded.contentVersionId, variant.decisionRow]).n,
+        1,
+        `the real Gate 2 evaluator must have recorded ${variant.decisionRow}`
+      );
+      assert.equal(storage.get("SELECT COUNT(*) AS n FROM decision_log WHERE subject_id = ? AND decision = 'GATE2_PASS'", [seeded.contentVersionId]).n, 0);
+      assert.equal(adapter.calls.length, 0, 'the provider must never be called for an item Gate 2 did not PASS');
+      assert.equal(storage.all('SELECT * FROM publications WHERE content_version_id = ?', [seeded.contentVersionId]).length, 0);
+      const cv = storage.get('SELECT state FROM content_versions WHERE id = ?', [seeded.contentVersionId]);
+      assert.notEqual(cv.state, 'FINAL_COMPLIANCE');
+      assert.notEqual(cv.state, 'PUBLISHED');
+    } finally {
+      cleanup(storage, dbPath, videoFile);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 // ---------------------------------------------------------------------
 // 6. D-C2 mode propagation (FIND-DC2-MODE-001): a SIMULATION
 //    autonomous run must never reach the Publication provider merely
@@ -1102,7 +1183,9 @@ test('WS2-A: attempted work with zero successes -> FAILED, driven by counters no
 
   const result = await runAutonomousOperation({
     storage,
-    stageFns: { script: async () => ({ rejected: true, reason: 'NO_ELIGIBLE_KEY_CLAIMS' }) }
+    // Completion integrity: a returned execution failure (not a terminal
+    // rejection verdict, which is counted separately) with nothing advancing.
+    stageFns: { script: async () => ({ outcome: 'GENERATION_FAILED' }) }
   });
 
   assert.equal(result.stopReason, 'no_progress');
@@ -1114,7 +1197,7 @@ test('WS2-A: attempted work with zero successes -> FAILED, driven by counters no
   cleanup(storage, dbPath);
 });
 
-test('WS2-A: no_work / zero attempted items -> COMPLETED, and no stage function is called', async () => {
+test('WS2-A: no_work / zero attempted items -> COMPLETED_NO_WORK (never ordinary COMPLETED), and no stage function is called', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
 
@@ -1128,7 +1211,7 @@ test('WS2-A: no_work / zero attempted items -> COMPLETED, and no stage function 
 
   assert.equal(result.stopReason, 'no_work');
   assert.ok(result.processed.every((p) => p.count === 0));
-  assert.equal(runRow(storage, result.runId).status, 'COMPLETED');
+  assert.equal(runRow(storage, result.runId).status, 'COMPLETED_NO_WORK');
 
   cleanup(storage, dbPath);
 });
@@ -1169,7 +1252,7 @@ test('WS2-A: uncaught stage error -> FAILED, rethrown, and later work is not exe
   cleanup(storage, dbPath);
 });
 
-test('WS2-A: a swallowed onStageError throw is not an attempt and never becomes an aggregate failure by itself', async () => {
+test('WS2-A: a swallowed mandatory onStageError throw is recorded as a failure and fails the run', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();
   seedChainAtState(storage, 'BRIEF_CREATED');
@@ -1185,7 +1268,8 @@ test('WS2-A: a swallowed onStageError throw is not an attempt and never becomes 
   });
 
   assert.equal(result.stopReason, 'no_progress');
-  assert.equal(runRow(storage, result.runId).status, 'COMPLETED');
+  // A thrown mandatory failure is never concealed, even when swallowed.
+  assert.equal(runRow(storage, result.runId).status, 'FAILED');
 
   cleanup(storage, dbPath);
 });
@@ -1225,8 +1309,9 @@ test('WS2-A: a retry-paced skip is not an attempt (item is not re-run and is not
   assert.equal(scriptCalls.filter((id) => id === paced.contentBriefId).length, 1);
   assert.equal(scriptCalls.filter((id) => id === mover.contentBriefId).length, 1);
   assert.equal(result.processed.find((p) => p.stage === 'script').count, 2);
-  // Every executed item was a contained non-success -> FAILED.
-  assert.equal(runRow(storage, result.runId).status, 'FAILED');
+  // Script rejections are terminal verdicts and the fact-check REJECT is a
+  // returned failure: verdicts are not failures, the failure is not hidden.
+  assert.equal(runRow(storage, result.runId).status, 'COMPLETED_WITH_FAILURES');
 
   cleanup(storage, dbPath);
 });
@@ -1276,7 +1361,7 @@ test('WS2-A: status reflects only the current invocation, not earlier invocation
     stageFns: {
       script: async ({ contentBriefId }) => {
         scriptCalls.push(contentBriefId);
-        return { rejected: true, reason: 'NO_ELIGIBLE_KEY_CLAIMS' };
+        return { outcome: 'GENERATION_FAILED' };
       }
     }
   });
@@ -1289,7 +1374,7 @@ test('WS2-A: status reflects only the current invocation, not earlier invocation
   setState(storage, itemB.contentBriefId, 'NEEDS_REVIEW');
   const third = await runAutonomousOperation({ storage });
   assert.equal(third.stopReason, 'no_work');
-  assert.equal(runRow(storage, third.runId).status, 'COMPLETED');
+  assert.equal(runRow(storage, third.runId).status, 'COMPLETED_NO_WORK');
   assert.equal(runRow(storage, second.runId).status, 'FAILED', 'earlier run row is unchanged');
 
   cleanup(storage, dbPath);
@@ -1380,7 +1465,9 @@ test('WS2-A: Research SOURCE_DISCOVERY_FAILED returned normally, and an already-
 
 test('WS2-A: Rights Verification PROCESSED is success; its normal non-success outcomes are contained', async () => {
   const cases = [
-    { outcome: 'PROCESSED', expected: 'COMPLETED' },
+    // The other mandatory stages return failures here, so a PROCESSED rights
+    // success alone is a partial run, never plain COMPLETED.
+    { outcome: 'PROCESSED', expected: 'COMPLETED_WITH_FAILURES' },
     { outcome: 'STRUCTURAL_FAILURE', expected: 'FAILED' },
     { outcome: 'NO_ASSETS_ATTACHED', expected: 'FAILED' },
     { outcome: 'NO_ELIGIBLE_ASSETS', expected: 'FAILED' }

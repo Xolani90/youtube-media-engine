@@ -232,9 +232,8 @@ test('failover 3: first provider throws a generic error -> second provider succe
   assert.equal(failing.completeCallCount, 1);
 });
 
-test('failover 3b: first provider times out (AbortError, the shape a stalled fetch now rejects with) -> second provider succeeds', async () => {
-  const timeoutErr = new Error('The operation was aborted.');
-  timeoutErr.name = 'AbortError';
+test('failover 3b: first provider times out (TimeoutError, the shape the adapter\'s own request timeout rejects with) -> second provider succeeds', async () => {
+  const timeoutErr = new DOMException('Gemini request timed out after 120000 ms', 'TimeoutError');
   const timingOut = new FakeThrowingHealthy('groq-free', timeoutErr);
   const router = new LLMRouter({
     priority: ['groq-free', 'gemini-free'],
