@@ -18,6 +18,8 @@ import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { selectEligibleFinalCompliance, selectEligiblePublications } from '../../src/autonomous/workSelection.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
+
+const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 import { checkPersistedStateIntegrity } from '../../scripts/check-persisted-state-integrity.js';
 
 /**
@@ -274,8 +276,10 @@ test('two invocations: rendered artifact survives a fresh runner; next stages se
     assert.notEqual(result.outcome, 'ARTIFACT_MISSING');
     assert.equal(result.outcome, 'PUBLISHED');
     assert.equal(adapter.calls.length, 1);
-    assert.equal(adapter.calls[0].mediaFilePath, P.shortFormPath);
-    assert.ok(fs.existsSync(adapter.calls[0].mediaFilePath));
+    const sourceChecksum = sha256File(P.shortFormPath);
+    assert.notEqual(adapter.calls[0].mediaFilePath, P.shortFormPath, 'adapter receives the immutable snapshot');
+    assert.equal(adapter.calls[0].mediaChecksum, sourceChecksum);
+    assert.equal(sha256File(adapter.calls[0].mediaFilePath), sourceChecksum, 'snapshot equals restored approved bytes');
   } finally {
     storage.close();
   }

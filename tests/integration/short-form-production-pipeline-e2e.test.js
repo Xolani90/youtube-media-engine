@@ -15,6 +15,14 @@ import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
 
+const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+function assertSnapshotHandoff(call, artifact) {
+  assert.notEqual(call.mediaFilePath, artifact.artifact_path, 'adapter receives immutable snapshot, not mutable original');
+  assert.equal(call.mediaChecksum, artifact.artifact_checksum);
+  assert.equal(sha256File(call.mediaFilePath), artifact.artifact_checksum, 'snapshot bytes equal approved bytes');
+}
+
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `shortform-e2e-${Date.now()}-${Math.random()}.db`);
   return { storage: new SqliteStorageDriver({ dbPath }), dbPath };
@@ -300,7 +308,7 @@ test('multi-provider publication: youtube_shorts publishes first (FINAL_COMPLIAN
     const result = await runPublication({ storage, contentBriefId, provider: 'youtube_shorts', adapter });
     assert.equal(adapter.calls.length, 1);
     // The vertical short-form file was uploaded, NOT the long-form one.
-    assert.equal(adapter.calls[0].mediaFilePath, shortResult.mediaArtifact.artifact_path);
+    assertSnapshotHandoff(adapter.calls[0], shortResult.mediaArtifact);
     assert.notEqual(adapter.calls[0].mediaFilePath, longFormResult.mediaArtifact.artifact_path);
     return result;
   });
@@ -329,7 +337,7 @@ test('multi-provider publication: youtube_shorts publishes first (FINAL_COMPLIAN
     const adapter = new MockYouTube({ status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'youtube', providerItemId: 'LONG_VIDEO_ID', providerUrl: 'https://youtu.be/LONG_VIDEO_ID' });
     const result = await runPublication({ storage, contentBriefId, provider: 'youtube', adapter });
     assert.equal(adapter.calls.length, 1);
-    assert.equal(adapter.calls[0].mediaFilePath, longFormResult.mediaArtifact.artifact_path);
+    assertSnapshotHandoff(adapter.calls[0], longFormResult.mediaArtifact);
     return result;
   });
   assert.equal(longFormPublished.outcome, 'PUBLISHED');

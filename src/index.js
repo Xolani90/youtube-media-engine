@@ -20,6 +20,9 @@ import { SystemRunRecorder, assertRunAllowed, AUTONOMOUS_RUN_ACTIVE } from './st
 import { resetRunDiagnostics, timeDiscovery, formatRunDiagnostics } from './diagnostics/runWorkloadDiagnostics.js';
 import { startTrace, traceAsync, traceSync, traceEvent } from './diagnostics/trace.js';
 import { classifyProviderError, ISOLATE, RESEARCH_FAILURE_NATURE } from './research/researchFailure.js';
+import { createRunShutdownSupervisor } from './state/runShutdown.js';
+import { assessRunLiveness, formatLivenessLine } from './state/runLiveness.js';
+import { readRunJournal } from './diagnostics/runProcessJournal.js';
 
 /**
  * Process exit code used when an invocation is REFUSED because another
@@ -120,6 +123,10 @@ export async function runAutonomousEntrypoint(deps = {}) {
   const ownsStorage = !deps.storage;
   const storage = deps.storage ?? createStorage();
   const recorder = new SystemRunRecorder(storage);
+  // Optional graceful-termination supervisor (installed by main(); absent for
+  // direct/test callers so this module never adds process-level side effects
+  // on their behalf).
+  const shutdown = deps.shutdown ?? null;
   let guard = null;
   let released = false;
   // True only when guardedRecorder.finishWithEvidence() has actually delegated to
@@ -150,6 +157,13 @@ export async function runAutonomousEntrypoint(deps = {}) {
     }
     guard = acquisition;
 
+    // Register the acquired run with the optional supervisor BEFORE any work
+    // starts, so a SIGTERM/SIGINT in Discovery is still attributed to this
+    // run. Never let diagnostics break acquisition.
+    try {
+      shutdown?.onRunAcquired?.({ runId: guard.id, mode: guard.mode, recorder, storage });
+    } catch { /* diagnostics only */ }
+
     // The runner is handed the ALREADY-ACQUIRED run, so one invocation has
     // exactly one system_runs row. start() keeps the original Owner-override
     // ordering (assertRunAllowed at runner start, after Discovery); finish()
@@ -160,14 +174,27 @@ export async function runAutonomousEntrypoint(deps = {}) {
         return { id: guard.id, mode: guard.mode };
       },
       finish: (runId, opts) => {
+        // The shutdown handler already wrote a terminal STOPPED row and is
+        // about to exit; do not overwrite it with a completion.
+        if (shutdown?.isFinalised?.(runId)) {
+          released = true;
+          return 0;
+        }
         const changes = recorder.finish(runId, opts);
         released = true;
+        try { shutdown?.onRunReleased?.({ runId, status: opts?.status ?? null }); } catch { /* diagnostics only */ }
         return changes;
       },
       finishWithEvidence: (runId, evidence, opts) => {
+        if (shutdown?.isFinalised?.(runId)) {
+          released = true;
+          evidenceBackedReleaseAttempted = true;
+          return 0;
+        }
         evidenceBackedReleaseAttempted = true;
         const changes = recorder.finishWithEvidence(runId, evidence, opts);
         released = true;
+        try { shutdown?.onRunReleased?.({ runId, status: evidence?.status ?? null }); } catch { /* diagnostics only */ }
         return changes;
       },
       logDecision: (runId, entry) => recorder.logDecision(runId, entry)
@@ -277,6 +304,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
       deps.discovery?.freshEvaluationBudget ?? config.discoveryFreshEvaluationBudget;
 
     phase = 'DISCOVERY_PIPELINE';
+    console.log('[entrypoint] discovery pipeline starting (admitted=' + (memory.admitted?.length ?? 0) + ')');
     const discoveryResult = await timeDiscovery(() => traceAsync('discovery.pipeline', { admitted: memory.admitted?.length }, () => runDiscoveryPipeline({
       storage,
       runId: deps.discovery?.runId ?? null,
@@ -332,11 +360,18 @@ export async function runAutonomousEntrypoint(deps = {}) {
     }));
 
     phase = 'RUNNER';
+    try { shutdown?.notePhase?.('RUNNER'); } catch { /* diagnostics only */ }
+    console.log('[entrypoint] runner starting');
     const runnerResult = await traceAsync('runner.operation', {}, () => runAutonomousOperation({
       ...deps,
       storage,
       systemRunRecorder: guardedRecorder,
       ceilingSummary,
+      // Diagnostics only: records the last fully completed stage in the run
+      // journal. Inert when no supervisor is supplied.
+      ...(shutdown ? {
+        onStageComplete: (stageName) => { try { shutdown.noteStage?.(stageName); } catch { /* diagnostics only */ } }
+      } : {}),
       llmRouter,
       researchPolicy: deps.researchPolicy ?? config.researchPolicy,
       // RG-02: the production path must actually receive a concrete
@@ -414,7 +449,10 @@ export async function runAutonomousEntrypoint(deps = {}) {
     } catch {
       // read-only / non-configurable property: the caller still gets the original error unchanged
     }
-    if (guard && !released) {
+    // A run the shutdown handler already terminated must not be re-labelled
+    // FAILED by an error observed afterwards (defence in depth for in-process
+    // callers; in production the handler exits immediately after its write).
+    if (guard && !released && !shutdown?.isFinalised?.(guard.id)) {
       // Classified record of WHY the run failed, written before the release so it survives even if the
       // release write fails. Best effort: it must never mask the original error or block the release.
       try {
@@ -453,9 +491,18 @@ export async function runAutonomousEntrypoint(deps = {}) {
 async function main() {
   startTrace();
   traceEvent('main.begin');
-  // No deps.discovery.rawFeatures supplied: runAutonomousEntrypoint falls
-  // back to the production feature-computation function (M2).
-  const result = await runAutonomousEntrypoint({});
+  // Graceful SIGTERM/SIGINT handling (best effort; see src/state/runShutdown.js).
+  // Installed only for the real CLI entrypoint, never for direct/test callers.
+  const shutdown = createRunShutdownSupervisor({ journalDir: config.runDiagnosticsDir });
+  shutdown.install();
+  let result;
+  try {
+    // No deps.discovery.rawFeatures supplied: runAutonomousEntrypoint falls
+    // back to the production feature-computation function (M2).
+    result = await runAutonomousEntrypoint({ shutdown });
+  } finally {
+    shutdown.dispose();
+  }
   traceEvent('main.entrypoint.returned', { refused: Boolean(result?.refused) });
 
   if (result.refused) {
@@ -465,6 +512,21 @@ async function main() {
       'Nothing was executed. If that run crashed, the Owner may reclaim it with ' +
       'scripts/reclaim-autonomous-run.js.'
     );
+    // ADVISORY ONLY: never reclaims and never changes a row. Distinguishes
+    // "the recorded process is gone" from "cannot tell", so the Owner has
+    // evidence before deciding. Old rows without a journal stay UNKNOWN.
+    try {
+      for (const active of result.activeRuns) {
+        const assessment = assessRunLiveness({
+          run: { ...active, status: 'RUNNING' },
+          journal: readRunJournal(config.runDiagnosticsDir, active.id)
+        });
+        if (assessment.verdict !== 'ALIVE') {
+          console.error(`[liveness] ${formatLivenessLine(assessment)}`);
+        }
+      }
+      console.error('Read-only check: node scripts/inspect-run-liveness.js --list');
+    } catch { /* diagnostics only */ }
     process.exitCode = REFUSED_EXIT_CODE;
     return;
   }

@@ -345,6 +345,16 @@ export function annotateTimingWithMotion(visualTiming) {
   ));
 }
 
+/** True only when an existing motion clip is exactly the clip this segment asks for. */
+export function isValidMotionClip(filePath, { width, height, fps, durationSeconds }) {
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).size <= 0) return false;
+  const frames = motionFrameCount(durationSeconds, fps);
+  try {
+    const v = probeJson(filePath, ['-count_frames']).streams?.find((s) => s.codec_type === 'video');
+    return !!v && v.width === width && v.height === height && Number(v.nb_read_frames) === frames;
+  } catch { return false; }
+}
+
 /**
  * Turns an annotated timeline into a render timeline: each segment carrying a
  * `motion` descriptor is rendered to a clip in `dir` and its `location` is
@@ -352,25 +362,44 @@ export function annotateTimingWithMotion(visualTiming) {
  * append the "repeat last file" still-image quirk workaround, which would
  * replay a whole clip). Segment start/duration are NOT altered -- the existing
  * timing contract still decides the slot. Returns { timing, cleanup }.
- * On failure every clip already written is removed before rethrowing.
+ *
+ * `resume: true` with a stable `tag` (the render-spec chunk key) reuses clips
+ * that already match this exact slot and keeps them if a later clip fails, so
+ * an interrupted long-form render resumes instead of restarting. Without
+ * resume the original behaviour is preserved: every clip is rendered and a
+ * failure removes all clips written by this call.
  */
-export function prepareMotionClips({ visualTiming, width, height, fps, dir, tag, videoEncoder }) {
+export function prepareMotionClips({ visualTiming, width, height, fps, dir, tag, videoEncoder, resume = false }) {
   const created = [];
   const cleanup = () => { for (const f of created.splice(0)) fs.rmSync(f, { force: true }); };
   try {
     const timing = visualTiming.map((seg, i) => {
       if (!seg.motion) return seg;
       const clipPath = path.join(dir, `.motion-${tag}-${i}.mp4`);
+      if (resume && isValidMotionClip(clipPath, { width, height, fps, durationSeconds: seg.duration_seconds })) {
+        created.push(clipPath);
+        return { ...seg, location: clipPath, pre_rendered: true };
+      }
+      fs.rmSync(clipPath, { force: true });
+      const tmpPath = path.join(dir, `.motion-${tag}-${i}.tmp-${process.pid}-${Date.now()}.mp4`);
+      try {
+        renderMotionClip({
+          imagePath: seg.location, outputPath: tmpPath, motion: seg.motion,
+          width, height, fps, durationSeconds: seg.duration_seconds, videoEncoder, crop: seg.crop
+        });
+        fs.renameSync(tmpPath, clipPath);
+      } catch (err) {
+        fs.rmSync(tmpPath, { force: true });
+        throw err;
+      }
       created.push(clipPath);
-      renderMotionClip({
-        imagePath: seg.location, outputPath: clipPath, motion: seg.motion,
-        width, height, fps, durationSeconds: seg.duration_seconds, videoEncoder, crop: seg.crop
-      });
       return { ...seg, location: clipPath, pre_rendered: true };
     });
     return { timing, cleanup };
   } catch (err) {
-    cleanup();
+    // A resumable run keeps completed clips; the non-resumable path preserves
+    // its original all-or-nothing cleanup.
+    if (!resume) cleanup();
     throw err;
   }
 }

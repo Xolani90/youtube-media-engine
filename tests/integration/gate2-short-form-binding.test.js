@@ -177,6 +177,23 @@ const mock = (provider = 'youtube_shorts') => {
   return m;
 };
 
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+/**
+ * Publication hands the adapter an immutable snapshot of the approved
+ * artifact, not the mutable original path. The snapshot must remain
+ * byte-identical to the approved file and carry the same checksum.
+ */
+function assertSnapshotHandoff(call, sourcePath) {
+  const sourceChecksum = sha256File(sourcePath);
+  assert.ok(call.mediaFilePath, 'adapter received a media path');
+  assert.notEqual(call.mediaFilePath, sourcePath, 'adapter must receive the snapshot, not the mutable original');
+  assert.equal(call.mediaChecksum, sourceChecksum, 'adapter received the approved artifact checksum');
+  assert.equal(sha256File(call.mediaFilePath), sourceChecksum, 'snapshot bytes equal the approved artifact bytes');
+}
+
 async function publishShorts(ctx, adapter = mock()) {
   return withLiveAuthorized([`publish:youtube_shorts:${ctx.contentVersionId}`], () =>
     runPublication({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, provider: 'youtube_shorts', adapter })
@@ -205,7 +222,7 @@ test('A. valid short-form authorization: PASS binds the short-form id + checksum
   const { result, adapter } = await publishShorts(ctx);
   assert.equal(result.outcome, 'PUBLISHED');
   assert.equal(adapter.calls.length, 1);
-  assert.equal(adapter.calls[0].mediaFilePath, ctx.shortForm.mediaArtifact.artifact_path);
+  assertSnapshotHandoff(adapter.calls[0], ctx.shortForm.mediaArtifact.artifact_path);
   assert.equal(adapter.calls[0].mediaChecksum, ctx.shortForm.mediaArtifact.artifact_checksum);
   ctx.cleanup();
 });
@@ -294,7 +311,7 @@ test('E. long-form regression: long-form publication is unaffected by (and indep
     runPublication({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, provider: 'youtube', adapter })
   );
   assert.equal(out.outcome, 'PUBLISHED');
-  assert.equal(adapter.calls[0].mediaFilePath, ctx.longForm.mediaArtifact.artifact_path);
+  assertSnapshotHandoff(adapter.calls[0], ctx.longForm.mediaArtifact.artifact_path);
   ctx.cleanup();
 
   // E2: no short-form row at all: PASS carries no short_form key; long-form publishes.
@@ -332,7 +349,7 @@ test('G. PASS issued BEFORE the short-form existed does not authorize shorts; re
 
   const { result, adapter } = await publishShorts(ctx);
   assert.equal(result.outcome, 'PUBLISHED');
-  assert.equal(adapter.calls[0].mediaFilePath, sf.mediaArtifact.artifact_path);
+  assertSnapshotHandoff(adapter.calls[0], sf.mediaArtifact.artifact_path);
   ctx.cleanup();
 });
 

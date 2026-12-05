@@ -21,6 +21,7 @@ import { createGate2Fixture, uuid, nowISO } from '../helpers/gate2-rule-fixture.
  */
 
 const MIGRATION_0036 = '0036_gate2_evaluation_records_and_dispositions.sql';
+const MIGRATION_0038 = '0038_publication_snapshots_and_attempt_history.sql';
 const ids = (s) => s.all('SELECT id FROM schema_migrations ORDER BY id').map((r) => r.id);
 const stateOf = (fx) => fx.storage.get('SELECT state FROM content_versions WHERE id = ?', [fx.contentVersionId]).state;
 
@@ -91,7 +92,9 @@ test('0035 -> 0036 with an existing legacy PASS: data preserved, the legacy PASS
     const legacyBefore = fx.storage.get('SELECT * FROM gate2_compliance_records WHERE id = ?', [legacyId]);
 
     await fx.storage.migrate();
-    assert.equal(ids(fx.storage).at(-1), MIGRATION_0036);
+    const appliedAfterUpgrade = ids(fx.storage);
+    assert.ok(appliedAfterUpgrade.includes(MIGRATION_0036), '0036 applied');
+    assert.equal(appliedAfterUpgrade.at(-1), MIGRATION_0038);
     for (const [t, n] of Object.entries(tablesBefore)) assert.equal(fx.storage.get(`SELECT COUNT(*) n FROM ${t}`).n, n, `${t} rows preserved`);
     const legacyAfter = fx.storage.get('SELECT * FROM gate2_compliance_records WHERE id = ?', [legacyId]);
     for (const k of Object.keys(legacyBefore)) assert.deepEqual(legacyAfter[k], legacyBefore[k], `legacy column ${k} unchanged`);
@@ -133,7 +136,9 @@ test('0035 -> 0036 with an open legacy Gate 2 REVIEW: still locked after upgrade
       assert.throws(() => fx.storage.run("UPDATE content_versions SET state = 'BLOCKED' WHERE id = ?", [fx.contentVersionId]), /recorded Gate 2 recovery/, 'locked at 0035');
 
       await fx.storage.migrate();
-      assert.equal(ids(fx.storage).at(-1), MIGRATION_0036);
+      const appliedAfterUpgrade = ids(fx.storage);
+    assert.ok(appliedAfterUpgrade.includes(MIGRATION_0036), '0036 applied');
+    assert.equal(appliedAfterUpgrade.at(-1), MIGRATION_0038);
       for (const s of ['FINAL_COMPLIANCE', 'BLOCKED', 'REJECTED']) {
         assert.throws(() => fx.storage.run('UPDATE content_versions SET state = ? WHERE id = ?', [s, fx.contentVersionId]), /recorded Gate 2 recovery or disposition/, `still locked after upgrade: ${s}`);
       }

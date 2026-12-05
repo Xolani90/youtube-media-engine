@@ -609,6 +609,7 @@ function eligibilitySignature(sweepEligible) {
  * @param {string} [deps.mode] - 'SIMULATION' | 'LIVE', forwarded to SystemRunRecorder.start(); defaults to config.runMode there
  * @param {SystemRunRecorder} [deps.systemRunRecorder] - injectable for tests; defaults to `new SystemRunRecorder(deps.storage)`
  * @param {(stageName: string, item: object, error: Error) => void} [deps.onStageError] - if provided, a thrown stage error is reported here and swallowed so the sweep continues with the next item; without it, a thrown error aborts the whole run (the system_runs record is marked FAILED) and is rethrown to the caller
+ * @param {(stageName: string) => void} [deps.onStageComplete] - optional diagnostics-only hook, called after a stage's items have all been processed. Never affects execution; not used by the runner itself.
  * @param {object} [deps.stageFns] - test-only per-stage function substitutes, keyed by stage name ('research', 'brief', 'script', 'fact-check', 'originality', 'quality-gate', 'production', 'asset-provisioning', 'rights-verification', 'media-production', 'short-form-production', 'final-compliance', 'publication'). `stageFns.publication` substitutes runPublication for every publication sub-stage: with a single resolved provider the one stage is literally named 'publication'; with a multi-provider fan-out each dynamically-named sub-stage (`publication:<provider>`) still resolves its run function through this same `stageFns.publication` key (not a per-provider key) and is called with that sub-stage's own `provider` argument, so a substitute needing per-provider behavior must branch on the `provider` it receives. Never used in normal operation.
  * @returns {Promise<{ runId: string, mode: string, sweeps: number, processed: Array<{ stage: string, count: number }>, stopReason: 'no_work' | 'no_progress' }>}
  */
@@ -702,6 +703,8 @@ export async function runAutonomousOperation(deps) {
 
       for (const { stage, items } of sweepEligible) {
         if (d6InvocationFatal) break;
+        const stageStartedAt = Date.now();
+        console.log(`[runner] stage ${stage.name}: ${items.length} item(s) starting`);
         for (const item of items) {
           if (d6InvocationFatal) break;
           // Skip only at execution time; the eligible lists and the
@@ -752,6 +755,10 @@ export async function runAutonomousOperation(deps) {
             }
           }
         }
+        console.log(`[runner] stage ${stage.name}: completed in ${Date.now() - stageStartedAt} ms`);
+        // Diagnostics only (optional): records the last fully completed stage
+        // for crash forensics. A broken hook must never affect the sweep.
+        try { deps.onStageComplete?.(stage.name); } catch { /* diagnostics only */ }
       }
 
       if (d6InvocationFatal) break;

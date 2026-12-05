@@ -16,6 +16,12 @@ import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
 
+function assertSnapshotHandoff(call, artifact) {
+  assert.notEqual(call.mediaFilePath, artifact.artifact_path, 'adapter receives immutable snapshot, not mutable original');
+  assert.equal(call.mediaChecksum, artifact.artifact_checksum);
+  assert.equal(sha256File(call.mediaFilePath), artifact.artifact_checksum, 'snapshot bytes equal approved bytes');
+}
+
 // WP0: finish and QC are orthogonal to what this suite verifies (motion descriptors, render spec, checksums)
 // and are covered by their own dedicated unit suites; disable them here to keep this integration suite
 // under the 120s per-test timeout. Motion itself stays ON (this suite is the motion integration test).
@@ -237,8 +243,7 @@ test('J. Gate 2 regression: a motion artifact is bound by id + checksum and auth
   const out = await withLiveAuthorized([`publish:youtube:${ctx.contentVersionId}`], () =>
     runPublication({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, provider: 'youtube', adapter }));
   assert.equal(out.outcome, 'PUBLISHED');
-  assert.equal(adapter.calls[0].mediaFilePath, long.mediaArtifact.artifact_path);
-  assert.equal(adapter.calls[0].mediaChecksum, long.mediaArtifact.artifact_checksum);
+  assertSnapshotHandoff(adapter.calls[0], long.mediaArtifact);
   ctx.cleanup();
 
   // Substituting the motion video after PASS is still blocked (identity/checksum binding intact).

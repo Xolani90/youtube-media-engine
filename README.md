@@ -13,7 +13,7 @@ Project name is a placeholder pending trademark/domain clearance — see
 ## Quick start
 
 ```bash
-npm install
+npm ci                  # reproducible install from package-lock.json
 cp .env.example .env   # edit as needed; defaults are safe (SIMULATION, autonomy disabled, R0)
 npm run migrate         # applies src/db/migrations/*.sql to ./data/media-engine.db
 npm test                 # runs all unit + integration tests

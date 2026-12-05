@@ -10,6 +10,20 @@ const KOKORO_WORKER = fileURLToPath(new URL('./kokoroWorker.js', import.meta.url
 // for a 2,300-character script), and the first run may also download the model.
 const DEFAULT_KOKORO_TIMEOUT_MS = 30 * 60 * 1000;
 
+// espeak-ng is local and fast (seconds for a full script). A hung synthesizer
+// must not hold the single-run guard open forever, so the child is bounded --
+// generously enough that a slow host is never mistaken for a hang.
+const DEFAULT_NARRATION_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** NARRATION_TIMEOUT_MS (ms) overrides the default; an invalid value throws. */
+export function resolveNarrationTimeoutMs(env = process.env) {
+  const raw = env.NARRATION_TIMEOUT_MS;
+  if (raw === undefined || String(raw).trim() === '') return DEFAULT_NARRATION_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`NARRATION_TIMEOUT_MS must be a positive number of milliseconds (got "${raw}")`);
+  return n;
+}
+
 /** KOKORO_TIMEOUT_MS (ms) overrides the default; an invalid value throws. */
 export function resolveKokoroTimeoutMs(env = process.env) {
   const raw = env.KOKORO_TIMEOUT_MS;
@@ -19,9 +33,51 @@ export function resolveKokoroTimeoutMs(env = process.env) {
   return n;
 }
 
+/** PROBETIMEOUT_MS (ms) overrides the default; an invalid value throws. */
+export function resolveNarrationProbeTimeoutMs(env = process.env) {
+  const raw = env.NARRATION_PROBETIMEOUT_MS;
+  if (raw === undefined || String(raw).trim() === "") return 30000;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n) || n > 2147483647) throw new Error(`NARRATION_PROBETIMEOUT_MS must be a positive integer no greater than 2147483647 (got "${raw}")`);
+  return n;
+}
+
 /** espeak-ng: local, free, deterministic CLI synthesis (the original v1 engine). */
 function runEspeak(text, outputWavPath) {
-  execFileSync(NARRATION_ENGINE, ['-w', outputWavPath, text], { stdio: ['ignore', 'ignore', 'pipe'] });
+  execFileSync(NARRATION_ENGINE, ['-w', outputWavPath, text], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    timeout: resolveNarrationTimeoutMs()
+  });
+}
+
+/**
+ * Cheap structural check that a synthesis result is a complete-looking WAV
+ * before it is promoted to the final deterministic path. A provider that
+ * exits 0 with a truncated/empty file must never leave something that looks
+ * like finished narration. Throws with a specific reason; the caller removes
+ * its temporary file on failure.
+ */
+export function assertValidNarrationWav(filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    throw new Error('narration produced no output file');
+  }
+  if (!stat.isFile() || stat.size <= 44) {
+    throw new Error(`narration output is not a usable WAV (size ${stat.size} bytes)`);
+  }
+  const head = Buffer.alloc(12);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    if (fs.readSync(fd, head, 0, 12, 0) < 12) throw new Error('narration output is truncated');
+  } finally {
+    try { fs.closeSync(fd); } catch { /* best effort */ }
+  }
+  if (head.toString('ascii', 0, 4) !== 'RIFF' || head.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('narration output is not a RIFF/WAVE file');
+  }
+  return stat.size;
 }
 
 /**
@@ -114,7 +170,10 @@ export function probeDurationSeconds(filePath) {
   const out = execFileSync(
     'ffprobe',
     ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: resolveNarrationProbeTimeoutMs()
+    }
   ).toString().trim();
   const duration = parseFloat(out);
   if (!Number.isFinite(duration) || duration <= 0) {

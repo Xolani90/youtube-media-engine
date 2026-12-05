@@ -15,6 +15,14 @@ import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
 
+const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+function assertSnapshotHandoff(call, artifact) {
+  assert.notEqual(call.mediaFilePath, artifact.artifact_path, 'adapter receives immutable snapshot, not mutable original');
+  assert.equal(call.mediaChecksum, artifact.artifact_checksum);
+  assert.equal(sha256File(call.mediaFilePath), artifact.artifact_checksum, 'snapshot bytes equal approved bytes');
+}
+
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `pub-e2e-${Date.now()}-${Math.random()}.db`);
   return { storage: new SqliteStorageDriver({ dbPath }), dbPath };
@@ -178,8 +186,9 @@ test('end-to-end: PRODUCED -> real rendered media artifact -> D-C2 authorized pu
     const result = await runPublication({ storage, contentBriefId, provider: 'youtube', adapter });
     assert.equal(adapter.calls.length, 1);
     // The request the core built and handed to the adapter is provider-neutral
-    // and carries the real rendered artifact through, unmodified.
-    assert.equal(adapter.calls[0].mediaFilePath, mediaResult.mediaArtifact.artifact_path);
+    // and carries the real rendered artifact through as an immutable,
+    // byte-identical snapshot.
+    assertSnapshotHandoff(adapter.calls[0], mediaResult.mediaArtifact);
     assert.equal(adapter.calls[0].title, 'Publication E2E Title');
     return result;
   });

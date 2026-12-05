@@ -35,6 +35,29 @@ export const OWNER_RECLAIM_PREFIX = 'OWNER_RECLAIMED:';
 
 export class OwnerReclamationError extends Error {}
 
+/**
+ * Shared UPDATE for finish()/finishIfRunning(): never overwrite an
+ * Owner-reclaimed row, optionally add a status predicate. Kept as one
+ * function so the two release paths cannot drift apart.
+ */
+function releaseRow(storage, runId, { status = 'COMPLETED', stopReason = null, ...rest } = {}, extraWhere = '') {
+  const ownerGuard = `(stop_reason IS NULL OR substr(stop_reason, 1, ${OWNER_RECLAIM_PREFIX.length}) <> '${OWNER_RECLAIM_PREFIX}')`;
+  if (Object.prototype.hasOwnProperty.call(rest, 'ceilingSummary')) {
+    const info = storage.run(
+      `UPDATE system_runs SET finished_at = ?, status = ?, stop_reason = ?, ceiling_summary = ?
+        WHERE id = ? AND ${ownerGuard}${extraWhere}`,
+      [new Date().toISOString(), status, stopReason, rest.ceilingSummary == null ? null : JSON.stringify(rest.ceilingSummary), runId]
+    );
+    return info.changes;
+  }
+  const info = storage.run(
+    `UPDATE system_runs SET finished_at = ?, status = ?, stop_reason = ?
+      WHERE id = ? AND ${ownerGuard}${extraWhere}`,
+    [new Date().toISOString(), status, stopReason, runId]
+  );
+  return info.changes;
+}
+
 export function assertRunAllowed({ mode, autonomousEnabled = config.autonomousEnabled }) {
   if (mode === 'LIVE' && !autonomousEnabled) {
     throw new AutonomousDisabledError(
@@ -142,20 +165,22 @@ export class SystemRunRecorder {
    * callers that never pass it see byte-for-byte the pre-ADR-0038 behavior.
    */
   finish(runId, { status = 'COMPLETED', stopReason = null, ...rest } = {}) {
-    if (Object.prototype.hasOwnProperty.call(rest, 'ceilingSummary')) {
-      const info = this.storage.run(
-        `UPDATE system_runs SET finished_at = ?, status = ?, stop_reason = ?, ceiling_summary = ?
-          WHERE id = ? AND (stop_reason IS NULL OR substr(stop_reason, 1, ${OWNER_RECLAIM_PREFIX.length}) <> '${OWNER_RECLAIM_PREFIX}')`,
-        [new Date().toISOString(), status, stopReason, rest.ceilingSummary == null ? null : JSON.stringify(rest.ceilingSummary), runId]
-      );
-      return info.changes;
-    }
-    const info = this.storage.run(
-      `UPDATE system_runs SET finished_at = ?, status = ?, stop_reason = ?
-        WHERE id = ? AND (stop_reason IS NULL OR substr(stop_reason, 1, ${OWNER_RECLAIM_PREFIX.length}) <> '${OWNER_RECLAIM_PREFIX}')`,
-      [new Date().toISOString(), status, stopReason, runId]
-    );
-    return info.changes;
+    return releaseRow(this.storage, runId, { status, stopReason, ...rest });
+  }
+
+  /**
+   * Releases a run ONLY while it is still RUNNING (graceful SIGTERM/SIGINT
+   * shutdown). Same evidence rules as finish(): an Owner-reclaimed row is
+   * never overwritten, and started_at/mode/config_snapshot are untouched.
+   *
+   * Unlike finish(), this is a no-op (returns 0) for a row that is already
+   * terminal. That makes the shutdown path idempotent and prevents a second
+   * terminal transition from replacing the one that already happened -- in
+   * particular, a late normal-completion release can never turn a shutdown's
+   * STOPPED row into COMPLETED.
+   */
+  finishIfRunning(runId, { status = 'STOPPED', stopReason = null, ...rest } = {}) {
+    return releaseRow(this.storage, runId, { status, stopReason, ...rest }, " AND status = 'RUNNING'");
   }
 
   /**
@@ -234,12 +259,21 @@ export function reclaimOrphanedRun(storage, { runId, actor, reason, now = () => 
   if (typeof reason !== 'string' || reason.trim().length === 0) {
     throw new OwnerReclamationError('reclamation requires a non-empty reason');
   }
-  const at = now().toISOString();
+  // Read the existing run record first, before we generate the finished_at timestamp.
+  // This lets the guard anchor finished_at to started_at when the clock is anomalous.
+  const before = storage.get('SELECT id, mode, status, started_at FROM system_runs WHERE id = ?', [runId]);
+  if (!before) {
+    throw new OwnerReclamationError(`no system_runs row with id ${runId}`);
+  }
+  const rawAt = now().toISOString();
+  // Guard: finished_at must not precede started_at. If the local clock is
+  // before the run's start time, anchor finished_at to started_at so the
+  // guard never produces an impossible timestamp.  Preserve the original
+  // started_at untouched and emit a clear warning.
+  const at = rawAt < (before.started_at || rawAt)
+    ? (console.warn(`[reclaimOrphanedRun] WARNING: generated finished_at ${rawAt} precedes started_at ${before.started_at}; anchoring finished_at to started_at`), before.started_at || rawAt)
+    : rawAt;
   return storage.transaction(() => {
-    const before = storage.get('SELECT id, mode, status, started_at FROM system_runs WHERE id = ?', [runId]);
-    if (!before) {
-      throw new OwnerReclamationError(`no system_runs row with id ${runId}`);
-    }
     const info = storage.run(
       `UPDATE system_runs SET finished_at = ?, status = 'STOPPED', stop_reason = ?
         WHERE id = ? AND status = 'RUNNING'`,

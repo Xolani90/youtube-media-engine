@@ -11,6 +11,7 @@
 // Usage:  node scripts/inspect-research-db.js "<path to fresh.db>" [sampleSize]
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
+import { readFeedAnnotations, formatAnnotationBlock, formatFailureLines } from '../src/publisherFeeds/report.js';
 
 const dbPath = process.argv[2];
 const sampleSize = Number(process.argv[3] || 8);
@@ -60,9 +61,10 @@ for (const p of projects) {
   }
   console.log('   sources for this project (role / quality / retrieval):');
   for (const r of db.prepare(
-    `SELECT role, quality_tier, retrieval_status, url FROM sources WHERE research_project_id = ? ORDER BY role, url`).all(p.id)) {
+    `SELECT role, quality_tier, retrieval_status, url, notes FROM sources WHERE research_project_id = ? ORDER BY role, url`).all(p.id)) {
     let host = r.url; try { host = new URL(r.url).host + new URL(r.url).pathname.slice(0, 40); } catch {}
-    console.log(`     ${String(r.role).padEnd(22)} ${String(r.quality_tier).padEnd(7)} ${String(r.retrieval_status).padEnd(10)} ${clip(host, 90)}`);
+    const failure = r.retrieval_status === 'FAILED' ? `  ${formatFailureLines(r.notes).slice(0, 2).join(' ')}` : '';
+    console.log(`     ${String(r.role).padEnd(22)} ${String(r.quality_tier).padEnd(7)} ${String(r.retrieval_status).padEnd(10)} ${clip(host, 90)}${failure}`);
   }
   console.log('   VERIFIED claims (up to 5):');
   for (const r of db.prepare(
@@ -71,4 +73,6 @@ for (const p of projects) {
     console.log(`     [${r.claim_type}${r.lb ? ',load-bearing' : ''}] ${clip(r.claim)}`);
   }
 }
+// Separate, labelled, NON-EVIDENTIARY publisher metadata; never part of the evidence/source counts above.
+for (const a of readFeedAnnotations((sql, params) => db.prepare(sql).all(...params))) console.log(`\n${formatAnnotationBlock(a)}`);
 db.close();

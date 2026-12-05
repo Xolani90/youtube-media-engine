@@ -17,6 +17,13 @@ import { config } from '../../src/config/index.js';
 import { passGate2, recordVerification } from '../helpers/gate2.js';
 import { writeMusicWav, decodeMono, toneLevelDb, MUSIC_HZ } from '../helpers/audioSignals.js';
 
+function assertSnapshotHandoff(call, artifact) {
+  assert.notEqual(call.mediaFilePath, artifact.artifact_path, 'adapter receives immutable snapshot, not mutable original');
+  assert.equal(call.mediaChecksum, artifact.artifact_checksum);
+  assert.equal(sha256File(call.mediaFilePath), artifact.artifact_checksum, 'snapshot bytes equal approved bytes');
+}
+
+
 // WP0: finish stays ON here because this suite asserts the finishing pass delivers stereo ("finishing delivers stereo").
 // Motion and QC are orthogonal to what this suite verifies (audio mix, channels, render spec, checksums) and
 // are covered by their own dedicated unit suites; disable them to reduce redundant FFmpeg work. D and L still
@@ -245,8 +252,7 @@ test('L. Gate 2 regression: a music-mixed artifact is bound by id + checksum, pu
   const out = await withLiveAuthorized([`publish:youtube:${ctx.contentVersionId}`], () =>
     runPublication({ storage: ctx.storage, contentBriefId: ctx.contentBriefId, provider: 'youtube', adapter }));
   assert.equal(out.outcome, 'PUBLISHED');
-  assert.equal(adapter.calls[0].mediaFilePath, long.mediaArtifact.artifact_path);
-  assert.equal(adapter.calls[0].mediaChecksum, long.mediaArtifact.artifact_checksum);
+  assertSnapshotHandoff(adapter.calls[0], long.mediaArtifact);
   ctx.cleanup();
 
   const ctx2 = await setup({ music: {} });

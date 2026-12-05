@@ -584,6 +584,22 @@ test('WP1 real pass: ten windows, SHA-256 framehash binding and exact raw-frame 
   assert.equal(r.status, QA_STATUS.COMPLETE, JSON.stringify(r.unavailable));
 });
 
+test('WP1 decoded-frame count uses the analysis budget, not the 30s probe budget', () => {
+  const f = make('sc-budget.mp4', [...moving(6), ...speechLike(6)]);
+  const countBudgets = [];
+  const runner = (cmd, args, o = {}) => {
+    // The whole-stream decode that counts decoded frames is the only ffprobe
+    // call with -count_frames; it must get the same budget as the analysis pass.
+    if (args.includes('-count_frames')) countBudgets.push(o.timeoutMs);
+    return defaultRunner(cmd, args, o);
+  };
+  const r = analyzeMediaQa(f, { runner });
+  assert.equal(r.single_colour.ran, true, JSON.stringify(r.unavailable));
+  assert.equal(countBudgets.length, 1, 'exactly one decoded-frame count pass');
+  assert.equal(countBudgets[0], 15 * 60_000, 'long-form frame counting must not use the 30s probe budget');
+  assert.equal(r.status, QA_STATUS.COMPLETE, JSON.stringify(r.unavailable));
+});
+
 test('WP1 reads fd3 from output4; moving it to output[3] makes the measurement unavailable', () => {
   const f = make('sc-descriptor.mp4', [...moving(2), ...speechLike(2)]);
   const runner = (cmd, args, o) => {

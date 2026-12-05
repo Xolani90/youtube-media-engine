@@ -105,8 +105,18 @@ export const RENDER_DEFAULTS = Object.freeze({
   //   short concat render:   547 -> 418 MB, SSIM Y 0.98879 -> 0.98891, PSNR 46.58 -> 46.62 dB, size +3.9%
   // Halving the lookahead costs a little rate-control efficiency; CRF 22 (default 23) buys it back, so quality
   // is unchanged. Resolution, fps, pixel format and the final finishing encode (finish.js) are not affected.
-  X264_INTERMEDIATE_ARGS: Object.freeze(['-crf', '22', '-x264-params', 'rc-lookahead=20']),
+  // The intermediate encode IS the final video stream (mux/finish copy it), so
+  // CRF 20 keeps quality while `veryfast` and a short lookahead keep the encode
+  // within the 2-core Celeron's thermal/time budget. Measured on the long-form
+  // acceptance run: this is several times faster than the previous default
+  // `medium` preset and remains visually transparent for 720p b-roll.
+  X264_INTERMEDIATE_ARGS: Object.freeze(['-preset', 'veryfast', '-crf', '20', '-x264-params', 'rc-lookahead=10']),
   AUDIO_ENCODER: 'aac',
+  // AAC at the encoder's default (~128 kb/s) overshot true peak by +0.9 dBFS on
+  // the 532 s espeak narration (measured with ebur128). 192 kb/s plus the
+  // limiter in render.js keeps the encoded true peak below the -0.1 dBFS
+  // blocking threshold while preserving intelligibility.
+  AUDIO_BITRATE: '192k',
   // Expected FFprobe-reported codec_name values for the encoders above —
   // used at validation time (§10). These are NOT the same strings as the
   // encoder names (e.g. 'libx264' encodes to a stream FFprobe reports as

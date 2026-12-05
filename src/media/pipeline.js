@@ -10,11 +10,12 @@ import { computeSceneSequencing } from './sceneSequencing.js';
 import { parseSceneUsageContext } from '../asset-provisioning/scenePlan.js';
 import { segmentCaptions, computeCaptionTiming } from './captionTiming.js';
 import { buildRenderSpec, renderSpecChecksum } from './renderSpec.js';
-import { synthesizeNarration, probeDurationSeconds } from './narration.js';
+import { synthesizeNarration, probeDurationSeconds, assertValidNarrationWav } from './narration.js';
 import { buildCaptionsFromAsr } from './asrCaptions.js';
 import { resolveAsrMode, transcribeAudio, writeTranscriptArtifact } from './asrWorker.js';
 import { scriptBodyToNarrationText, ScriptBodyContractError } from './scriptText.js';
 import { renderSilentVideo, muxNarration, writeSrtFile } from './render.js';
+import { renderSilentVideoChunked, resolveChunkedRenderEnabled, resolveChunkSeconds, renderChunkKey, preserveChunkEvidence } from './chunkedRender.js';
 import { resolveShortFormMusic } from './shortMusic.js';
 import { selectMusicAsset, resolveMusicMixEnabled, resolveMixParams, probeMusicFile } from './audioMix.js';
 import { resolveMotionEnabled, annotateTimingWithMotion, prepareMotionClips } from './motion.js';
@@ -27,7 +28,7 @@ import { mediaDir, finalizeArtifact, sha256File } from './artifactStore.js';
 import { selectShortFormSegment, trimVisualTiming, trimCaptionTiming } from './shortFormSelection.js';
 import { AssetProvenanceRepository } from '../state/AssetProvenance.js';
 import { config } from '../config/index.js';
-import { traceSync } from '../diagnostics/trace.js';
+import { traceSync, traceEvent } from '../diagnostics/trace.js';
 import { isQuarantined, recordFailedAttemptIfRetryable, retryFields, FAILURE_NATURE, RETRY_STAGE } from '../state/StageRetryPolicy.js';
 
 /** Same shape/discipline as every other stage's local logDecision helper. Media Production never transitions content_versions.state, so resultingState is always null here. */
@@ -238,7 +239,7 @@ function runAsrStep({ storage, runId, contentVersionId, dir, narrationPath, narr
  * @param {string} [deps.artifactsDir] - defaults to config.mediaArtifactsDir
  * @param {string} [deps.runId]
  */
-export function runMediaProduction({ storage, contentBriefId, artifactsDir = config.mediaArtifactsDir, runId = null }) {
+export function runMediaProduction({ storage, contentBriefId, artifactsDir = config.mediaArtifactsDir, runId = null, narrationEngines = null, acceptanceEvidenceDir = null }) {
   const nowISO = () => new Date().toISOString();
 
   const eligibility = resolveProductionForMedia(storage, contentBriefId);
@@ -382,8 +383,10 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
   const narrationTmpPath = path.join(dir, `.narration.wav.tmp-${process.pid}-${Date.now()}`);
   let narrationDurationSeconds;
   let narrationProvider;
+  let narrationPromoted = false;
   try {
-    const narrationResult = traceSync('child.narration', { textChars: narrationText?.length }, () => synthesizeNarration(narrationText, narrationTmpPath));
+    const narrationResult = traceSync('child.narration', { textChars: narrationText?.length }, () =>
+      synthesizeNarration(narrationText, narrationTmpPath, narrationEngines ? { engines: narrationEngines } : {}));
     narrationProvider = narrationResult?.provider ?? null;
     if (narrationResult?.fallbackReason) {
       logDecision(storage, {
@@ -391,10 +394,18 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
         decision: DECISION_LOG_DECISION.NARRATION_PROVIDER_FALLBACK, reason: `kokoro_failed_used_${narrationProvider}: ${narrationResult.fallbackReason}`
       }, nowISO);
     }
+    // Validate BEFORE promotion: a truncated/empty file from a provider that
+    // exited 0 must never occupy the final deterministic path. (A hard kill
+    // of this process cannot reach this point at all; the temp name stays.)
+    assertValidNarrationWav(narrationTmpPath);
     fs.renameSync(narrationTmpPath, narrationPath);
+    narrationPromoted = true;
     narrationDurationSeconds = traceSync('child.ffprobe.narration', {}, () => probeDurationSeconds(narrationPath));
   } catch (err) {
     fs.rmSync(narrationTmpPath, { force: true });
+    // Only remove the final path if THIS attempt promoted it. A failure before
+    // the rename must leave an earlier valid narration.wav untouched.
+    if (narrationPromoted) fs.rmSync(narrationPath, { force: true });
     return failWith(
       OUTCOME.NARRATION_FAILED, DECISION_LOG_DECISION.NARRATION_FAILED,
       `narration_failed_${err.message}`, err.message
@@ -556,46 +567,91 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
   const renderSpec = buildRenderSpec({ contentVersion, narrationPath, narrationDurationSeconds, narrationProvider, music: musicMix, visualTiming, captions: captionTiming, width: renderSize.width, height: renderSize.height });
   const { json: renderSpecJson, checksum: renderSpecChecksumValue } = renderSpecChecksum(renderSpec);
 
+  // --- Render configuration (bounded, resumable long-form rendering) ---
+  let chunkedRender;
+  let chunkSeconds = null;
+  let chunkKey = null;
+  try {
+    chunkedRender = resolveChunkedRenderEnabled();
+    if (chunkedRender) {
+      chunkSeconds = resolveChunkSeconds();
+      chunkKey = renderChunkKey({
+        renderSpecChecksum: renderSpecChecksumValue,
+        width: renderSize.width,
+        height: renderSize.height,
+        fps: RENDER_DEFAULTS.FPS,
+        videoEncoder: RENDER_DEFAULTS.VIDEO_ENCODER,
+        targetChunkSeconds: chunkSeconds
+      });
+    }
+  } catch (err) {
+    return failWith(
+      OUTCOME.RENDER_FAILED, DECISION_LOG_DECISION.RENDER_FAILED,
+      `render_config_failed_${err.message}`, err.message
+    );
+  }
+  // Stable tag so motion clips and chunks are reusable after an interruption.
+  const motionTag = renderSpecChecksumValue.slice(0, 20);
+
   // --- Render (temporary paths; only promoted to final paths after validation) ---
   const silentVideoTmpPath = path.join(dir, `.silent.tmp-${process.pid}-${Date.now()}.mp4`);
   const concatListTmpPath = path.join(dir, `.concat.tmp-${process.pid}-${Date.now()}.txt`);
   const finalVideoTmpPath = path.join(dir, `.video.tmp-${process.pid}-${Date.now()}.mp4`);
   const finalVideoPath = path.join(dir, 'video.mp4');
-  // Only written when there are captions to burn in.
-  const captionsSrtTmpPath = captionTiming.length > 0
+  // Only written for the non-chunked path; the chunked path writes one
+  // chunk-local .srt per chunk so global caption timestamps stay correct.
+  const captionsSrtTmpPath = !chunkedRender && captionTiming.length > 0
     ? path.join(dir, `.captions.tmp-${process.pid}-${Date.now()}.srt`)
     : null;
 
   const finishProfile = resolveFinishProfile();
   const finishedVideoTmpPath = `${finalVideoTmpPath}.finish.mp4`;
   let motionClips = null;
+  let chunkedResult = null;
+  let renderCompleted = false;
   try {
     if (captionsSrtTmpPath) {
       writeSrtFile(captionTiming, captionsSrtTmpPath);
     }
-    // Motion clips are temporary intermediates in the same media dir; they
-    // feed the existing concat -> renderSilentVideo -> mux path and are always
-    // removed (finally). A motion failure is a render failure, never a
-    // silently degraded artifact.
+    // Motion clips are durable intermediates in the same media dir. A resumed
+    // run reuses clips that still match their slot; a failure keeps them.
     motionClips = traceSync('child.ffmpeg.motion', { segments: visualTiming?.length }, () => prepareMotionClips({
       visualTiming,
       width: renderSize.width,
       height: renderSize.height,
       fps: RENDER_DEFAULTS.FPS,
       dir,
-      tag: `${process.pid}-${Date.now()}`,
-      videoEncoder: RENDER_DEFAULTS.VIDEO_ENCODER
-    }));
-    traceSync('child.ffmpeg.render', { segments: visualTiming?.length }, () => renderSilentVideo({
-      visualTiming: motionClips.timing,
-      width: renderSize.width,
-      height: renderSize.height,
-      fps: RENDER_DEFAULTS.FPS,
+      tag: motionTag,
       videoEncoder: RENDER_DEFAULTS.VIDEO_ENCODER,
-      listPath: concatListTmpPath,
-      outputPath: silentVideoTmpPath,
-      subtitlesPath: captionsSrtTmpPath
+      resume: true
     }));
+    if (chunkedRender) {
+      chunkedResult = traceSync('child.ffmpeg.render.chunked', { segments: visualTiming?.length, chunkSeconds }, () => renderSilentVideoChunked({
+        visualTiming: motionClips.timing,
+        captionTiming,
+        width: renderSize.width,
+        height: renderSize.height,
+        fps: RENDER_DEFAULTS.FPS,
+        videoEncoder: RENDER_DEFAULTS.VIDEO_ENCODER,
+        dir,
+        key: chunkKey,
+        targetChunkSeconds: chunkSeconds,
+        outputPath: silentVideoTmpPath,
+        videoCodecName: RENDER_DEFAULTS.VIDEO_CODEC_NAME
+      }));
+    } else {
+      traceSync('child.ffmpeg.render', { segments: visualTiming?.length }, () => renderSilentVideo({
+        visualTiming: motionClips.timing,
+        width: renderSize.width,
+        height: renderSize.height,
+        fps: RENDER_DEFAULTS.FPS,
+        videoEncoder: RENDER_DEFAULTS.VIDEO_ENCODER,
+        listPath: concatListTmpPath,
+        outputPath: silentVideoTmpPath,
+        subtitlesPath: captionsSrtTmpPath,
+        durationSeconds: narrationDurationSeconds
+      }));
+    }
     traceSync('child.ffmpeg.mux', {}, () => muxNarration({
       silentVideoPath: silentVideoTmpPath,
       narrationPath,
@@ -609,6 +665,7 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
       traceSync('child.ffmpeg.finish', {}, () => finishRenderedVideo({ inputPath: finalVideoTmpPath, outputPath: finishedVideoTmpPath }));
       fs.renameSync(finishedVideoTmpPath, finalVideoTmpPath);
     }
+    renderCompleted = true;
   } catch (err) {
     fs.rmSync(silentVideoTmpPath, { force: true });
     fs.rmSync(finalVideoTmpPath, { force: true });
@@ -618,7 +675,28 @@ export function runMediaProduction({ storage, contentBriefId, artifactsDir = con
       `render_failed_${err.message}`, err.message
     );
   } finally {
-    motionClips?.cleanup();
+    // Preserve completed chunks/clips after a failure so the next run resumes.
+    if (renderCompleted) {
+      // Acceptance evidence must be captured BEFORE the ordinary cleanup
+      // removes the chunk directory. This is best-effort and never changes
+      // render behaviour; the acceptance harness verifies the result.
+      if (acceptanceEvidenceDir && chunkedResult) {
+        try {
+          const preserved = preserveChunkEvidence({
+            chunkRoot: chunkedResult.chunkRoot,
+            manifestPath: chunkedResult.manifestPath,
+            destDir: path.join(acceptanceEvidenceDir, 'render')
+          });
+          traceEvent('child.ffmpeg.render.evidence_preserved', {
+            preserved: preserved.preserved, chunkCount: preserved.chunkCount ?? 0, reason: preserved.reason ?? null
+          });
+        } catch (err) {
+          traceEvent('child.ffmpeg.render.evidence_preserve_failed', { message: String(err?.message ?? err).slice(0, 200) });
+        }
+      }
+      motionClips?.cleanup();
+      chunkedResult?.cleanup();
+    }
     fs.rmSync(finishedVideoTmpPath, { force: true });
     fs.rmSync(silentVideoTmpPath, { force: true });
     if (captionsSrtTmpPath) fs.rmSync(captionsSrtTmpPath, { force: true });

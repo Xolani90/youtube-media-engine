@@ -4,6 +4,8 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
+# Crash/interruption diagnostics (one JSON sidecar per run; local evidence).
+data/run_diagnostics/
 *.log
 *.patch
 run*-db/

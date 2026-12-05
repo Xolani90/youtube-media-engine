@@ -242,6 +242,12 @@ export const config = {
   // productionArtifactsDir exactly — no cloud/object storage.
   mediaArtifactsDir: process.env.MEDIA_ARTIFACTS_DIR || path.join(REPO_ROOT, 'data', 'media_artifacts'),
 
+  // Crash/interruption diagnostics (src/diagnostics/runProcessJournal.js):
+  // one small JSON sidecar per run recording pid/ppid/host/last completed
+  // stage/termination reason. Local only, not a lease or heartbeat, and never
+  // read by the single-run guard (ADR-0024). Written under data/ (untracked).
+  runDiagnosticsDir: process.env.RUN_DIAGNOSTICS_DIR || path.join(REPO_ROOT, 'data', 'run_diagnostics'),
+
   // Asset Provisioning (src/asset-provisioning/): local directory downloaded
   // stock assets are written to. The default is IDENTICAL to
   // PixabayAssetSourceProvider's own built-in default (os.tmpdir()/

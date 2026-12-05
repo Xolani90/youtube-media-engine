@@ -1,4 +1,5 @@
 import { runFfmpeg } from './ffmpegFailure.js';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CAPTION_DEFAULTS, RENDER_DEFAULTS } from './constants.js';
@@ -30,7 +31,33 @@ export function buildCaptionForceStyle({ height, captionStyle = null }) {
   }
   return parts.join(',');
 }
-import { buildMusicMixFilter } from './audioMix.js';
+import { buildMusicMixFilter, buildLoudnormStage } from './audioMix.js';
+
+/**
+ * Builds the ffmpeg concat-demuxer list for a visual timeline.
+ *
+ * FFmpeg's concat demuxer does not honour the final entry's `duration`
+ * unless the final file is repeated without a trailing duration (still-image
+ * workaround). Real video files already carry their own duration, so a
+ * `video_clip` or a pre-rendered motion clip must NOT be repeated.
+ *
+ * Exported for direct, pure unit testing.
+ */
+export function buildConcatList(visualTiming) {
+  if (!visualTiming || visualTiming.length === 0) {
+    throw new Error('buildConcatList requires at least one visual timing segment');
+  }
+  const escape = (p) => p.replace(/'/g, "'\\''");
+  const lines = [];
+  for (const seg of visualTiming) {
+    lines.push(`file '${escape(seg.location)}'`);
+    lines.push(`duration ${seg.duration_seconds}`);
+  }
+  const last = visualTiming[visualTiming.length - 1];
+  const lastIsRealVideo = last.pre_rendered === true || last.asset_type === 'video_clip';
+  if (!lastIsRealVideo) lines.push(`file '${escape(last.location)}'`);
+  return lines.join('\n') + '\n';
+}
 
 /**
  * Renders a silent slideslow video from an ordered visual timeline
@@ -39,29 +66,13 @@ import { buildMusicMixFilter } from './audioMix.js';
  * filter-graph abstraction). Two explicit, separate FFmpeg invocations
  * (this + muxAudio below) rather than one complex filter_complex command
  * — easier to inspect, easier to fail at a specific, attributable step.
- *
- * The FFmpeg concat demuxer requires the final listed file to be
- * repeated without a trailing `duration` directive (a documented FFmpeg
- * quirk: the last file's `duration` is otherwise not honored) — that
- * repetition is applied here, not left to the caller.
  */
-export function renderSilentVideo({ visualTiming, width, height, fps, videoEncoder, listPath, outputPath, subtitlesPath = null, captionStyle = null }) {
+export function renderSilentVideo({ visualTiming, width, height, fps, videoEncoder, listPath, outputPath, subtitlesPath = null, captionStyle = null, durationSeconds = null }) {
   if (!visualTiming || visualTiming.length === 0) {
     throw new Error('renderSilentVideo requires at least one visual timing segment');
   }
 
-  const escape = (p) => p.replace(/'/g, "'\\''");
-  const lines = [];
-  for (const seg of visualTiming) {
-    lines.push(`file '${escape(seg.location)}'`);
-    lines.push(`duration ${seg.duration_seconds}`);
-  }
-  const last = visualTiming[visualTiming.length - 1];
-  // The repeat-last-file quirk workaround only applies to still images. A
-  // pre-rendered motion clip (motion.js) is a real video file whose `duration`
-  // is honored, and repeating it would replay the whole clip.
-  if (!last.pre_rendered) lines.push(`file '${escape(last.location)}'`);
-  fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(listPath, buildConcatList(visualTiming), 'utf8');
 
   // Media Production v1.1: captions are burned in by extending this same
   // -vf chain with FFmpeg's `subtitles` filter (libass). The existing
@@ -102,6 +113,10 @@ export function renderSilentVideo({ visualTiming, width, height, fps, videoEncod
     // Bounded lookahead + compensating CRF for libx264 (memory; see RENDER_DEFAULTS.X264_INTERMEDIATE_ARGS).
     ...(videoEncoder === 'libx264' ? RENDER_DEFAULTS.X264_INTERMEDIATE_ARGS : []),
     '-pix_fmt', 'yuv420p',
+    // Bounds the output to the slot's declared duration. This is essential for
+    // a chunk ending on a video_clip: the concat demuxer ignores the final
+    // entry's `duration` and would otherwise play the clip to its own end.
+    ...(durationSeconds != null ? ['-t', String(durationSeconds)] : []),
     path.resolve(outputPath)
   ];
 
@@ -150,6 +165,47 @@ export function writeSrtFile(captionTiming, srtPath) {
 
 export const LOUDNORM_TARGETS = Object.freeze({ I: -16, TP: -1.5, LRA: 11 });
 export const LOUDNORM_OUTPUT_SAMPLE_RATE = 48000;
+// -3 dBFS sample-peak ceiling. AAC can overshoot a sample-peak limiter by
+// roughly 1 dB on transients, so this still leaves true peak below the QC
+// -0.1 dBFS blocking threshold with margin.
+export const AUDIO_LIMITER_CEILING = 0.708;
+
+/** Parses the JSON block loudnorm prints to stderr in measuring mode. Throws on malformed output. */
+export function parseLoudnormJson(stderr) {
+  const text = String(stderr ?? '');
+  const start = text.lastIndexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end < start) throw new Error('loudnorm_measure_no_json');
+  const j = JSON.parse(text.slice(start, end + 1));
+  for (const k of ['input_i', 'input_tp', 'input_lra', 'input_thresh', 'target_offset']) {
+    if (!Number.isFinite(Number(j[k]))) throw new Error(`loudnorm_measure_${k}_not_finite`);
+  }
+  return j;
+}
+
+/** Pure: narration-only audio chain. Two-pass linear loudnorm when measured, otherwise single-pass; always limiter + 48 kHz. */
+export function buildNarrationAudioFilter({ measured = null, targets = LOUDNORM_TARGETS, sampleRate = LOUDNORM_OUTPUT_SAMPLE_RATE, limiter = AUDIO_LIMITER_CEILING } = {}) {
+  const stage = buildLoudnormStage({ loudnorm: targets, measured });
+  return `${stage},aresample=${sampleRate},alimiter=limit=${limiter}:level=disabled`;
+}
+
+function measureLoudness({ inputPath, filter, filterComplex = false, narrationPath = null, musicPath = null, durationSeconds = null }) {
+  const args = ['-hide_banner', '-nostdin', '-i', inputPath];
+  if (narrationPath) args.push('-i', narrationPath);
+  if (musicPath) args.push('-stream_loop', '-1', '-i', musicPath);
+  args.push('-vn');
+  if (filterComplex) args.push('-filter_complex', filter, '-map', '[aout]');
+  else args.push('-af', filter);
+  if (durationSeconds != null) args.push('-t', String(durationSeconds));
+  args.push('-f', 'null', '-');
+  const r = spawnSync('ffmpeg', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (r.error) throw new Error(`loudnorm_measure_spawn_failed: ${r.error.message}`);
+  if (r.status !== 0) {
+    const tail = String(r.stderr ?? '').trim().split('\n').slice(-3).join(' | ');
+    throw new Error(`loudnorm_measure_failed: exit=${r.status} ${tail}`.slice(0, 500));
+  }
+  return parseLoudnormJson(r.stderr);
+}
 
 /**
  * Muxes narration audio onto the (already-rendered, video-only) silent
@@ -157,19 +213,50 @@ export const LOUDNORM_OUTPUT_SAMPLE_RATE = 48000;
  * the shorter of the two streams — since visual timing (§7) is computed
  * to sum exactly to the narration duration, this is a safety bound, not
  * the mechanism that aligns them.
+ *
+ * Audio is measured first, then encoded through loudnorm's linear second
+ * pass followed by alimiter. The previous single-pass dynamic loudnorm at
+ * AAC's default bitrate overshot true peak by +0.9 dBFS on a 532 s espeak
+ * narration (measured on the encoded file); 192 kb/s plus the limiter keeps
+ * the encoded true peak around -2.7 dBFS. If measurement is unavailable the
+ * single-pass chain is still limiter-protected (fail-safe, never raw audio).
  */
 export function muxNarration({ silentVideoPath, narrationPath, audioEncoder, outputPath, normalizeLoudness = true, music = null }) {
+  const audioBitrateArgs = audioEncoder === 'aac' ? ['-b:a', RENDER_DEFAULTS.AUDIO_BITRATE] : [];
+
   // Optional background music (audioMix.js): `music` is
-  // { path, narrationDurationSeconds, params }. Absent -> the code below is
-  // exactly the original narration-only command. Present -> ONE filter graph
-  // ducks the music under the narration, mixes, and then applies the SAME
-  // loudnorm targets to the mix (normalization stays the last audio step).
+  // { path, narrationDurationSeconds, params }. Absent -> narration-only.
+  // Present -> ONE filter graph ducks the music under the narration, mixes,
+  // then applies the same loudness targets to the mix. The mix is measured
+  // first so the second pass can be linear and limiter-protected.
   if (music) {
+    let measured = null;
+    if (normalizeLoudness) {
+      try {
+        const measureFilter = buildMusicMixFilter({
+          params: music.params,
+          narrationDurationSeconds: music.narrationDurationSeconds,
+          sampleRate: LOUDNORM_OUTPUT_SAMPLE_RATE,
+          loudnorm: LOUDNORM_TARGETS,
+          printFormat: true
+        });
+        measured = measureLoudness({
+          inputPath: silentVideoPath,
+          narrationPath,
+          musicPath: music.path,
+          filter: measureFilter,
+          filterComplex: true,
+          durationSeconds: music.narrationDurationSeconds
+        });
+      } catch { measured = null; }
+    }
     const filter = buildMusicMixFilter({
       params: music.params,
       narrationDurationSeconds: music.narrationDurationSeconds,
       sampleRate: LOUDNORM_OUTPUT_SAMPLE_RATE,
-      loudnorm: normalizeLoudness ? LOUDNORM_TARGETS : null
+      loudnorm: normalizeLoudness ? LOUDNORM_TARGETS : null,
+      measured,
+      limiter: normalizeLoudness ? AUDIO_LIMITER_CEILING : null
     });
     runFfmpeg('mux_music',
       [
@@ -182,6 +269,7 @@ export function muxNarration({ silentVideoPath, narrationPath, audioEncoder, out
         '-c:v', 'copy',
         '-ar', String(LOUDNORM_OUTPUT_SAMPLE_RATE),
         '-c:a', audioEncoder,
+        ...audioBitrateArgs,
         '-shortest',
         '-movflags', '+faststart',
         outputPath
@@ -190,14 +278,18 @@ export function muxNarration({ silentVideoPath, narrationPath, audioEncoder, out
     );
     return;
   }
-  // Single-pass EBU R128 loudness normalization (FFmpeg `loudnorm`, the
-  // established approach for consistent voice level). loudnorm internally
-  // resamples to 192 kHz, so the output rate is pinned explicitly to 48 kHz.
-  // Targets: -16 LUFS integrated, -1.5 dBTP true peak, LRA 11 (common
-  // online-video spoken-word targets). Pass normalizeLoudness: false to keep
-  // the previous pass-through audio.
+
+  let measured = null;
+  if (normalizeLoudness) {
+    try {
+      measured = measureLoudness({
+        inputPath: narrationPath,
+        filter: `${buildLoudnormStage({ loudnorm: LOUDNORM_TARGETS, printFormat: true })}`
+      });
+    } catch { measured = null; }
+  }
   const audioFilterArgs = normalizeLoudness
-    ? ['-af', `loudnorm=I=${LOUDNORM_TARGETS.I}:TP=${LOUDNORM_TARGETS.TP}:LRA=${LOUDNORM_TARGETS.LRA}`, '-ar', String(LOUDNORM_OUTPUT_SAMPLE_RATE)]
+    ? ['-af', buildNarrationAudioFilter({ measured }), '-ar', String(LOUDNORM_OUTPUT_SAMPLE_RATE)]
     : [];
   runFfmpeg('mux',
     [
@@ -207,6 +299,7 @@ export function muxNarration({ silentVideoPath, narrationPath, audioEncoder, out
       '-c:v', 'copy',
       ...audioFilterArgs,
       '-c:a', audioEncoder,
+      ...audioBitrateArgs,
       '-shortest',
       '-movflags', '+faststart',
       outputPath

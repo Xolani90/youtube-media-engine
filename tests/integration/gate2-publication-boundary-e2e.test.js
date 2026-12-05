@@ -144,12 +144,29 @@ async function expectPublicationRefused(fx, { reason, detail, cv = fx.contentVer
   return out;
 }
 
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+/**
+ * Publication now hands the adapter an immutable snapshot, never the mutable
+ * approved artifact path. The handoff must still be byte-for-byte the approved
+ * artifact, and the checksum handed over must be that artifact's checksum.
+ */
+function assertSnapshotHandoff(call, sourcePath) {
+  const sourceChecksum = sha256File(sourcePath);
+  assert.ok(call.mediaFilePath, 'adapter received a media path');
+  assert.notEqual(call.mediaFilePath, sourcePath, 'adapter must receive the snapshot, not the mutable original');
+  assert.equal(call.mediaChecksum, sourceChecksum, 'adapter received the approved artifact checksum');
+  assert.equal(sha256File(call.mediaFilePath), sourceChecksum, 'snapshot bytes equal the approved artifact bytes');
+}
+
 async function expectPublished(fx) {
   const adapter = new RecordingAdapter();
   const out = await withPublishAuthorized([fx.contentVersionId], () => runPublication({ storage: fx.storage, contentBriefId: fx.contentBriefId, adapter }));
   assert.equal(out.outcome, 'PUBLISHED', `outcome ${out.outcome} (${out.reason})`);
   assert.equal(adapter.calls.length, 1);
-  assert.equal(adapter.calls[0].mediaFilePath, fx.mediaPath);
+  assertSnapshotHandoff(adapter.calls[0], fx.mediaPath);
   assert.equal(stateOf(fx.storage, fx.contentVersionId), 'PUBLISHED');
   assert.equal(fx.storage.get("SELECT status FROM publications WHERE content_version_id = ?", [fx.contentVersionId]).status, 'PUBLISHED');
   assert.equal(fx.storage.get("SELECT COUNT(*) n FROM decision_log WHERE subject_id = ? AND decision = 'AUTHORIZATION_GRANTED'", [fx.contentVersionId]).n, 1);
@@ -390,7 +407,7 @@ describe('short-form independence through runPublication (no render: real files,
       assert.equal(shorts.adapter.calls.length, 0);
       const long = await publishAs(fx, 'youtube');
       assert.equal(long.out.outcome, 'PUBLISHED', `${long.out.outcome} ${long.out.reason}`);
-      assert.equal(long.adapter.calls[0].mediaFilePath, fx.mediaPath);
+      assertSnapshotHandoff(long.adapter.calls[0], fx.mediaPath);
     });
   });
 
@@ -416,7 +433,7 @@ describe('short-form independence through runPublication (no render: real files,
       const shorts = await publishAs(fx, 'youtube_shorts');
       assert.equal(shorts.out.outcome, 'PUBLISHED', `${shorts.out.outcome} ${shorts.out.reason}`);
       assert.equal(shorts.adapter.calls.length, 1);
-      assert.equal(shorts.adapter.calls[0].mediaFilePath, sfPath);
+      assertSnapshotHandoff(shorts.adapter.calls[0], sfPath);
     });
   });
 });

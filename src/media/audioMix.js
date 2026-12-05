@@ -87,8 +87,13 @@ const num = (n) => String(Math.round(n * 1e6) / 1e6);
 /**
  * Pure: the filter_complex string for narration (input 1) + music (input 2).
  * Same params + duration + sample rate + loudnorm targets -> byte-identical string.
+ *
+ * `measured` (optional) switches loudnorm to its accurate linear second pass;
+ * `limiter` (optional) appends alimiter after loudnorm so the AAC encode cannot
+ * overshoot the true-peak ceiling. `printFormat` adds loudnorm's JSON summary
+ * for the measurement pass. With none of them the string is unchanged.
  */
-export function buildMusicMixFilter({ params, narrationDurationSeconds, sampleRate, loudnorm }) {
+export function buildMusicMixFilter({ params, narrationDurationSeconds, sampleRate, loudnorm, measured = null, limiter = null, printFormat = false }) {
   const p = resolveMixParams(params);
   if (typeof narrationDurationSeconds !== 'number' || !Number.isFinite(narrationDurationSeconds) || narrationDurationSeconds <= 0) {
     throw new AudioMixError('DURATION_INVALID', `narration duration must be > 0 (got ${narrationDurationSeconds})`);
@@ -98,16 +103,30 @@ export function buildMusicMixFilter({ params, narrationDurationSeconds, sampleRa
   const fadeIn = Math.min(p.fade_in_seconds, d);
   const fadeOut = Math.min(p.fade_out_seconds, d);
   const common = `aresample=${sampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo`;
-  return [
+  const loudnormStage = loudnorm
+    ? `[mix]${buildLoudnormStage({ loudnorm, measured, printFormat })}${limiter ? '[norm]' : '[aout]'}`
+    : '[mix]anull[aout]';
+  const stages = [
     `[1:a]${common},asplit=2[nar][key]`,
     `[2:a]${common},volume=${num(p.music_gain_db)}dB,afade=t=in:st=0:d=${num(fadeIn)},afade=t=out:st=${num(d - fadeOut)}:d=${num(fadeOut)}[mus]`,
     `[mus][key]sidechaincompress=threshold=${num(p.threshold)}:ratio=${num(p.ratio)}:attack=${num(p.attack_ms)}:release=${num(p.release_ms)}:makeup=${num(p.makeup)}[duck]`,
     `[nar][duck]amix=inputs=2:duration=first:dropout_transition=0[mix]`,
     // loudnorm === null only when the caller explicitly opted out of normalization (normalizeLoudness: false).
-    loudnorm
-      ? `[mix]loudnorm=I=${loudnorm.I}:TP=${loudnorm.TP}:LRA=${loudnorm.LRA}[aout]`
-      : '[mix]anull[aout]'
-  ].join(';');
+    loudnormStage
+  ];
+  if (loudnorm && limiter) stages.push(`[norm]alimiter=limit=${num(limiter)}:level=disabled[aout]`);
+  return stages.join(';');
+}
+
+/** Pure: one loudnorm node, optionally with the measured linear second-pass values and/or JSON stats. */
+export function buildLoudnormStage({ loudnorm, measured = null, printFormat = false }) {
+  let stage = `loudnorm=I=${loudnorm.I}:TP=${loudnorm.TP}:LRA=${loudnorm.LRA}`;
+  if (measured) {
+    stage += `:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}`
+      + `:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true`;
+  }
+  if (printFormat) stage += ':print_format=json';
+  return stage;
 }
 
 /**

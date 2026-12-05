@@ -59,12 +59,14 @@ export class TavilySearchProvider extends ResearchSourceProvider {
   constructor({
     fetchImpl = fetch,
     apiKeyProvider = () => process.env.TAVILY_API_KEY,
-    baseUrl = 'https://api.tavily.com/search'
+    baseUrl = 'https://api.tavily.com/search',
+    timeoutMs = 20000
   } = {}) {
     super();
     this._fetch = fetchImpl;
     this._apiKeyProvider = apiKeyProvider;
     this._baseUrl = baseUrl;
+    this._timeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20000;
   }
 
   get id() {
@@ -94,6 +96,9 @@ export class TavilySearchProvider extends ResearchSourceProvider {
 
     const boundedMaxResults = clampMaxResults(maxResults);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this._timeoutMs);
+
     let res;
     try {
       res = await this._fetch(this._baseUrl, {
@@ -106,11 +111,15 @@ export class TavilySearchProvider extends ResearchSourceProvider {
           query,
           search_depth: 'basic',
           max_results: boundedMaxResults
-        })
+        }),
+        signal: controller.signal
       });
     } catch (err) {
-      // Network-level failure reaching Tavily.
-      return { candidates: [], failures: [{ error: `network error contacting Tavily: ${err.message}` }] };
+      clearTimeout(timer);
+      // Network-level failure reaching Tavily, including timeout/abort.
+      const isTimeout = err && (err.name === 'AbortError' || /abort/i.test(String(err.message || '')));
+      const prefix = isTimeout ? `Tavily request timed out after ${this._timeoutMs} ms` : `network error contacting Tavily: ${err.message}`;
+      return { candidates: [], failures: [{ error: prefix }] };
     }
 
     if (!res.ok) {
@@ -124,6 +133,7 @@ export class TavilySearchProvider extends ResearchSourceProvider {
       } catch {
         // Best-effort only; an unreadable body doesn't change the outcome.
       }
+      clearTimeout(timer);
       return {
         candidates: [],
         failures: [{ error: `Tavily HTTP ${res.status}${detail ? `: ${detail}` : ''}` }]
@@ -134,10 +144,12 @@ export class TavilySearchProvider extends ResearchSourceProvider {
     try {
       data = await res.json();
     } catch (err) {
+      clearTimeout(timer);
       return { candidates: [], failures: [{ error: `malformed Tavily response: ${err.message}` }] };
     }
 
     if (!data || !Array.isArray(data.results)) {
+      clearTimeout(timer);
       return { candidates: [], failures: [{ error: 'Tavily response missing results array' }] };
     }
 
@@ -159,6 +171,7 @@ export class TavilySearchProvider extends ResearchSourceProvider {
       candidates.push(candidate);
     }
 
+    clearTimeout(timer);
     return { candidates, failures: [] };
   }
 }

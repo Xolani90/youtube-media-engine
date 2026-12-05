@@ -658,7 +658,11 @@ export function analyzeMediaQa(filePath, {
       if (!durationExact || !tbExact || tbExact.num <= 0n) {
         noteUnavailable('single_colour', !durationExact ? 'DURATION_UNKNOWN' : 'TIMEBASE_UNKNOWN');
       } else {
-        const frameCount = countDecodedFrames(runner, ffprobePath, filePath, timeouts.probe);
+        // Counting decoded frames decodes the WHOLE stream, exactly like the
+        // analysis pass. It must use the analysis budget: the 30 s probe budget
+        // is only enough for metadata and silently times out on long-form
+        // (measured 59 s for a 596 s / 14,306-frame artefact).
+        const frameCount = countDecodedFrames(runner, ffprobePath, filePath, timeouts.analysis);
         if (frameCount.failure) {
           noteUnavailable('single_colour', frameCount.failure);
         } else {

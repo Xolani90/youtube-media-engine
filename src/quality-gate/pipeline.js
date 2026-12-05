@@ -142,32 +142,43 @@ export function runQualityGate({ storage, contentBriefId, runId = null }) {
       throw new Error(`content_versions no longer points at script ${script.id} for content_brief ${contentBriefId}; refusing to persist Quality Gate result.`);
     }
 
-    // Only transition from the exact state Gate 1 is defined for
-    // (ORIGINALITY_CHECK -> QUALITY_GATE -> target). A content_version
-    // that has already been resolved by a prior Gate 1 run (i.e. already
-    // sitting at QUALITY_GATE, PRODUCTION_READY, NEEDS_REVIEW, or
-    // BLOCKED) is NOT re-transitioned — this guarantees an
-    // already-resolved result can never be silently downgraded or
-    // reprocessed. The checks above are still computed and logged for
-    // audit purposes, but no state-machine write occurs.
-    let transitioned = false;
-    if (cv.state === 'ORIGINALITY_CHECK') {
-      if (!canTransition(cv.state, 'QUALITY_GATE')) {
-        throw new InvalidTransitionError(`${cv.state} -> QUALITY_GATE is not a valid transition`);
-      }
-      let newState = transition(cv.state, 'QUALITY_GATE');
-      storage.run('UPDATE content_versions SET state = ? WHERE id = ?', [newState, cv.id]);
-      logDecision(storage, {
-        runId, stage: QUALITY_GATE_STAGE, subjectType: 'content_version', subjectId: cv.id,
-        decision: DECISION_LOG_DECISION.QUALITY_GATE_ENTERED, reason: 'quality_gate_entered', resultingState: newState
-      }, nowISO);
+    // Gate 1 evaluates a version only from its defined entry state. A stale or
+    // already-resolved version is a normal non-transition, not an evaluation:
+    // do not emit Quality-Gate decision records that would imply otherwise.
+    if (cv.state !== 'ORIGINALITY_CHECK') {
+      return { transitioned: false, reason: 'wrong_initial_state' };
+    }
 
-      if (!canTransition(newState, targetState)) {
-        throw new InvalidTransitionError(`${newState} -> ${targetState} is not a valid transition`);
-      }
-      newState = transition(newState, targetState);
-      storage.run('UPDATE content_versions SET state = ? WHERE id = ?', [newState, cv.id]);
-      transitioned = true;
+    if (!canTransition(cv.state, 'QUALITY_GATE')) {
+      throw new InvalidTransitionError(`${cv.state} -> QUALITY_GATE is not a valid transition`);
+    }
+    let newState = transition(cv.state, 'QUALITY_GATE');
+    const firstUpdate = storage.run(
+      `UPDATE content_versions
+       SET state = ?
+       WHERE id = ? AND script_id = ? AND state = 'ORIGINALITY_CHECK'`,
+      [newState, cv.id, script.id]
+    );
+    if (firstUpdate.changes !== 1) {
+      throw new Error(`Quality Gate entry transition affected ${firstUpdate.changes} rows; expected exactly 1.`);
+    }
+    logDecision(storage, {
+      runId, stage: QUALITY_GATE_STAGE, subjectType: 'content_version', subjectId: cv.id,
+      decision: DECISION_LOG_DECISION.QUALITY_GATE_ENTERED, reason: 'quality_gate_entered', resultingState: newState
+    }, nowISO);
+
+    if (!canTransition(newState, targetState)) {
+      throw new InvalidTransitionError(`${newState} -> ${targetState} is not a valid transition`);
+    }
+    newState = transition(newState, targetState);
+    const secondUpdate = storage.run(
+      `UPDATE content_versions
+       SET state = ?
+       WHERE id = ? AND script_id = ? AND state = 'QUALITY_GATE'`,
+      [newState, cv.id, script.id]
+    );
+    if (secondUpdate.changes !== 1) {
+      throw new Error(`Quality Gate exit transition affected ${secondUpdate.changes} rows; expected exactly 1.`);
     }
 
     // Per-check decision_log entries — sufficient to reconstruct exactly
@@ -182,10 +193,10 @@ export function runQualityGate({ storage, contentBriefId, runId = null }) {
     logDecision(storage, {
       runId, stage: QUALITY_GATE_STAGE, subjectType: 'content_version', subjectId: cv.id,
       decision: aggregateResult, reason: `quality_gate_evaluated_aggregate_${aggregateResult}`,
-      resultingState: transitioned ? targetState : null
+      resultingState: targetState
     }, nowISO);
 
-    return { transitioned };
+    return { transitioned: true };
   });
 
   return {
@@ -193,6 +204,7 @@ export function runQualityGate({ storage, contentBriefId, runId = null }) {
     checks,
     aggregate: aggregateResult,
     targetState,
-    transitioned: outcome.transitioned
+    transitioned: outcome.transitioned,
+    ...(outcome.reason ? { reason: outcome.reason } : {})
   };
 }

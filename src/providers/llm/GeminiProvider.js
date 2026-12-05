@@ -381,6 +381,7 @@ export class GeminiProvider extends LLMProvider {
     const bodyJson = JSON.stringify(body);
 
     let res;
+    let timer;
     // Independent, bounded retry budgets. The 429 budget is unchanged
     // (MAX_ATTEMPTS_ON_429 - 1 retries); transient 5xx and
     // timeout/abort/network failures each have their own small budget.
@@ -395,7 +396,7 @@ export class GeminiProvider extends LLMProvider {
       const ticket = await this._acquirePacingSlot();
       // The try opens immediately after the slot is acquired, so ANY throw
       // between here and fetch still frees the FIFO slot in the finally.
-      let timer;
+      timer = undefined;
       try {
         const controller = new AbortController();
         // Abort WITH a named reason: fetch then rejects with exactly this TimeoutError (verified on Node
@@ -423,16 +424,18 @@ export class GeminiProvider extends LLMProvider {
         }, (r) => ({ status: r?.status }));
       } catch (err) {
         // Timeout / abort / network interruption: no response was received.
+        clearTimeout(timer);
         if (isTransientNetworkError(err) && retriesNetwork < MAX_RETRIES_ON_NETWORK_FAILURE) {
           retriesNetwork++;
           const delayMs = transientBackoffMs(retriesNetwork);
           recordRetrySleep(delayMs); // diagnostics only
           await traceAsync('llm.retry.sleep', { provider: 'gemini-free', delayMs, reason: 'network' }, () => this._sleep(delayMs));
+          clearTimeout(timer);
           continue;
         }
         throw err;
       } finally {
-        clearTimeout(timer);
+        // Keep the timer active for body consumption below; only release the pacing slot here.
         ticket.release(); // no-op once markStart() ran; frees the slot if fetch was never reached
       }
 
@@ -453,9 +456,11 @@ export class GeminiProvider extends LLMProvider {
             retriesStatus++;
             recordRetrySleep(delayMs); // diagnostics only
             await traceAsync('llm.retry.sleep', { provider: 'gemini-free', delayMs, reason: `http_${res.status}` }, () => this._sleep(delayMs));
+            clearTimeout(timer);
             continue;
           }
         }
+        clearTimeout(timer);
         throw buildGeminiRequestError(res, errorBody);
       }
 
@@ -463,6 +468,7 @@ export class GeminiProvider extends LLMProvider {
       // immediately -- deterministic client/config errors are never
       // retried. Provider cooldown/health-memory is scoped to 429 only.
       if (res.status !== 429) {
+        clearTimeout(timer);
         throw buildGeminiRequestError(res, errorBody);
       }
 
@@ -479,6 +485,7 @@ export class GeminiProvider extends LLMProvider {
       if (delayMs > MAX_TRANSIENT_RETRY_DELAY_MS) {
         recordProviderRateLimit('gemini-free', delayMs);
         traceEvent('llm.provider.cooldown.recorded', { provider: 'gemini-free', cooldownMs: delayMs, reason: 'retry_delay_exceeds_cap' });
+        clearTimeout(timer);
         throw buildGeminiRequestError(res, errorBody);
       }
 
@@ -488,15 +495,22 @@ export class GeminiProvider extends LLMProvider {
       if (retries429 + 1 >= MAX_ATTEMPTS_ON_429) {
         recordProviderRateLimit('gemini-free', delayMs);
         traceEvent('llm.provider.cooldown.recorded', { provider: 'gemini-free', cooldownMs: delayMs });
+        clearTimeout(timer);
         throw buildGeminiRequestError(res, errorBody);
       }
 
       retries429++;
       recordRetrySleep(delayMs); // diagnostics only
       await traceAsync('llm.retry.sleep', { provider: 'gemini-free', delayMs }, () => this._sleep(delayMs));
+      clearTimeout(timer);
     }
 
-    const data = await traceAsync('llm.http.body', { provider: 'gemini-free' }, () => res.json());
+    let data;
+    try {
+      data = await traceAsync('llm.http.body', { provider: 'gemini-free' }, () => res.json());
+    } finally {
+      clearTimeout(timer);
+    }
     const parts = data?.candidates?.[0]?.content?.parts;
     const text = Array.isArray(parts) ? parts.map((p) => p?.text ?? '').join('') : '';
     // Observability: Gemini's `candidates[0].finishReason` (e.g. 'STOP',
