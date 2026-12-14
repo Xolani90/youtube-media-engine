@@ -77,6 +77,36 @@ Vendored under `third_party/vidlint/` (`src/` otherwise unmodified; the unused `
 
 Vendored into src/media/vendor/smartcrop.cjs and adapted in src/media/saliencyCrop.js / src/media/saliencyCropWorker.js. Used only as a local image-analysis helper via @napi-rs/canvas. No network access. Smartcrop is a framing proposal only; it provides no subject detection or subject-retention guarantee. Required MIT notice retained.
 
+## ipaddr.js special-range cross-check (donor oracle; not shipped)
+
+| Component | Version | License | Source |
+|---|---|---|---|
+| ipaddr.js | 2.5.0 (npm integrity sha512-aq+t5NAc+cS6rZQQVWC2x98CPqGtKKTMDd4Gaodv0wShnItdKg/51djkGJ1hqH+Oy0ivDftCbSLCQob8zso01w==; evaluated from the registry tarball, SHA-1 7d4b6c39f9392fb61cf807de6e425e22c10e061f) | MIT (Copyright (C) 2011-2017 whitequark) | https://github.com/whitequark/ipaddr.js |
+
+Not a runtime dependency and no donor code is shipped: the IPv4/IPv6 `SpecialRanges` tables in ipaddr.js 2.5.0 were used once (2026-12-09) as an independent differential oracle against AME's own `src/network/ssrfGuard.js` classifier over a 95-address boundary corpus. The boundary test vectors derived from that comparison (including the recorded intentional divergences: embedded-IPv4 judgement for mapped/translated/NAT64 forms, refusal outside `2000::/3`, wholesale refusal of `2001::/23`, and IANA-global AS112/AMT anycast left public) are pinned in `tests/unit/ssrf-pinned-transport-local.test.js` ("donor cross-check"). AME's classifier itself is an original implementation over Node's `net` validation; ipaddr.js was rejected as a runtime dependency because AME's fail-closed policy is stricter than the donor's named-range defaults and a second parser would duplicate `net.isIPv6` validation without changing any verdict. Required MIT notice retained:
+
+```text
+Copyright (C) 2011-2017 whitequark <whitequark@whitequark.org>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
 ## YouTube Bulk Uploader upload-ledger concepts (ported, not copied verbatim)
 
 | Component | License | Source |
@@ -110,3 +140,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Google News URL decoder concepts (wrapper resolution, adapted)
+
+- Upstream concepts: `dariandanciu/google-news-url-decoder` (MIT License;
+  zero-dependency Node implementation inspected 2026-12-14), cross-checked
+  against `SSujitX/google-news-url-decoder` (MIT).
+- Mechanism adapted (reimplemented, not vendored): since mid-2024 Google
+  News RSS article links are opaque `/rss/articles/` tokens; the article
+  redirect page embeds `data-n-a-sg` / `data-n-a-ts` parameters which,
+  posted with the article id to Google's internal `Fbv4je` batchexecute
+  RPC, return the publisher URL. AME's implementation
+  (`src/providers/research/GoogleNewsRssSearchProvider.js`) runs this on
+  AME's pinned SSRF transport only, with byte caps, timeouts, manual
+  redirects, a per-result attempt bound, and fail-closed per-item
+  exclusion; it is opt-in per provider instance and enabled only on the
+  no-key default path in `src/index.js`.
+- Licence: MIT (see upstream repository LICENSE). No donor code is
+  copied verbatim; no dependency was added.

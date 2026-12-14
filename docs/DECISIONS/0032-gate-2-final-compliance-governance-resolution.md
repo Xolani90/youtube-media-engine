@@ -325,3 +325,144 @@ a separate Owner implementation authorization is required.
 ADR-0030 and ADR-0031 unchanged. config/authorized_external_actions.json remains [].
 No source, test, config, migration or schema change.
 ```
+
+## 20. Amendments
+
+Recorded with the implementation that carries them. Each amendment changes
+only what it names; every other section of this ADR stands.
+
+### A1. Basis-aware GC-005 (policy pack 1.1.0)
+
+**Finding.** GC-005 assumed every `claim_sources` link comes from claim
+extraction and required exactly one `EXTRACTED` row per linked source. A link
+created by quote validation (`EVIDENCE_VERIFICATION`) has a different, legitimate
+basis that GC-005 could not recognise, and for such a link GC-005 never looked
+at the validation evidence at all.
+
+**Decision.**
+
+- `claim_sources` records, at write time and write-once, `basis`
+  (`EXTRACTION` | `EVIDENCE_VERIFICATION`), `basis_decision_id` (the
+  `decision_log` row that created the link) and `source_content_sha256` (hash of
+  `sources.content` when the link was written). The three are set together or
+  not at all, and a basis-stamped row cannot be updated, replaced
+  (`INSERT OR REPLACE`) or deleted (migration 0034).
+- One shared validator (`src/compliance/provenanceBasis.js`) is used by the
+  evaluator and, through `collectProvenance`, by the publication-boundary
+  verification. For an `EXTRACTION` link: exactly one valid `EXTRACTED` decision
+  for the source, and the link names it. For an `EVIDENCE_VERIFICATION` link: a
+  `SUPPORTS` / `quote_validated` decision for that exact claim and source, a
+  `corroborating` role, and the recorded quote still present in the stored source
+  (whitespace-normalised only, the same rule the verifier used). For both: the
+  source belongs to the brief's research project (the scope rule legacy links
+  are held to) and the stored source content still hashes to the recorded
+  value. Each key claim must
+  keep at least one valid evidence link, and an invalid link is not excused by a
+  valid sibling.
+- **Legacy links are not reclassified.** A link with `basis` NULL keeps the
+  original strict rule, the original reason strings and the original evidence
+  shape. A legacy source that only has verification links therefore still fails
+  GC-005; the defect is fixed for links written from this change onward.
+- Basis-stamped links add `claim_links` to the evidence references. Evidence for
+  legacy-only chains is byte-for-byte unchanged.
+- The policy pack version is raised to **1.1.0**. Under section 15 check 10 this
+  makes every Gate 2 PASS recorded under 1.0.0 non-authorizing until Gate 2
+  re-evaluates it. That is the intended consequence of changing a rule's meaning.
+
+### A2. NEEDS_REVIEW recovery
+
+**Finding.** `NEEDS_REVIEW` was terminal with no recoverable next action
+(sections 11 and 17 listed an exit workflow as out of scope).
+
+**Decision.** This amendment supersedes the section 17 exclusion for the
+`NEEDS_REVIEW` exit only (the `BLOCKED` exit stays out of scope), on the Owner's
+approval of this implementation. The exit is a controlled recovery, never a
+status edit:
+
+- A recovery names who initiated it and why, re-runs all five rules against
+  current evidence, and appends a new PASS and moves the item to
+  `FINAL_COMPLIANCE` only if every rule passes **and** the new PASS passes
+  `verifyGate2Pass`; otherwise everything rolls back. If the issue is unresolved
+  nothing is appended to `gate2_compliance_records`, the state is unchanged, and
+  the attempt is recorded.
+- Attempts are kept in the append-only `gate2_review_recoveries` ledger
+  (migration 0035). For a content version with an **open Gate 2 `REVIEW`** (a
+  Gate 2 `REVIEW` record newer than the PASS of its latest `RECOVERED` ledger
+  row), the database refuses any exit from `NEEDS_REVIEW` unless the target is
+  `FINAL_COMPLIANCE`, the newest ledger `RECOVERED` row exists, and its PASS is
+  still the newest compliance record. The same lock covers the insert path: the
+  row cannot be re-created outside `NEEDS_REVIEW` (`INSERT OR REPLACE`, or
+  `DELETE` + re-`INSERT`) while the review is open. Appending further compliance
+  records or editing the status cannot close an open review.
+- Limit: these are database triggers. They stop application code and ordinary
+  manual edits; they do not stop a writer who drops the triggers or forges a
+  consistent PASS record and ledger row together. Under A2 alone such a forged
+  PASS was authorizing at the publication boundary; A3 closes that.
+- `NEEDS_REVIEW` has two kinds of origin. A Gate 2 origin (`PRODUCED` or
+  `FINAL_COMPLIANCE` -> `NEEDS_REVIEW`) always appends a Gate 2 `REVIEW` record
+  and is database-locked as above. Any other origin (for example the Quality
+  Gate's aggregate `REVIEW`) has no Gate 2 `REVIEW` record: migration 0035 adds
+  no restriction for it, it is not recoverable by `recoverGate2Review`, and its
+  exit workflow remains out of scope (section 17).
+- Recovery never publishes, calls a provider or consults authorization.
+  `FINAL_COMPLIANCE -> PRODUCED`, same-state transitions and the `BLOCKED` exit
+  remain unauthorized.
+
+### A3. Publication trust boundary and explicit disposition
+
+**Finding.** Under A1/A2 the publication boundary (`verifyGate2Pass`) checked a
+PASS's bindings and evidence references, but trusted the rule results stored
+in it. A PASS appended with ordinary SQL, copying the current bindings and
+evidence and claiming every rule passed, together with a matching `RECOVERED`
+ledger row, moved a failing item to `FINAL_COMPLIANCE` and was authorizing.
+Separately, a Gate 2 `NEEDS_REVIEW` could only be recovered, never closed.
+
+**Decision.**
+
+- **Evaluation record** (migration 0036). Every new `gate2_compliance_records`
+  row carries `evaluation_json`, canonical JSON (keys sorted) binding: content
+  version id, policy id and exact version, the exact sorted rule set, each
+  rule's result and reason, the decision, the full binding, the evidence
+  references, `evaluated_at` (= the row's `created_at`) and
+  `evaluation_sequence` (the row's ordinal within its content version,
+  computed in the insert transaction). `evaluation_digest` is SHA-256 of
+  `evaluation_json`. The database refuses a new row without both. The policy
+  pack must now carry a non-empty `policy_id`.
+- **The publication boundary re-establishes the PASS instead of trusting it.**
+  After the twelve section 15 checks, `verifyGate2Pass` requires: no
+  disposition for the item (13); the record present, canonical and matching
+  its digest (14); every row column equal to the record (15); the record valid
+  under the ACTIVE policy -- same policy id and version, exactly the policy's
+  rule set, each rule present once, none unknown, every result PASS, decision
+  PASS (16); the ordinal equal to the row's real position (17); and a fresh
+  `evaluateGate2()` now, giving PASS and reproducing the record's rule results,
+  binding and evidence exactly (18). The one exclusion in 18 is the
+  short-form binding (`evidence.short_form`): a long-form PASS stays
+  independent of the short-form artifact, and SHORT_FORM publication checks
+  that binding against the actual file in `verifyShortFormBinding`; the stored
+  binding is still covered by checks 14-15. Recovery and the Gate 2 stage use
+  the same function. Legacy rows without a record are never authorizing.
+- **What the digest is not.** It has no key. It detects inconsistent or edited
+  records; it does not prove who wrote one, because anyone who can write the
+  database can recompute it. There is no cryptographic protection in this
+  design. Check 18 is what makes a forged or copied PASS useless: it can only
+  pass when the content genuinely passes every rule now, which is exactly when
+  a real Gate 2 run would produce the same PASS.
+- **Disposition.** `disposeGate2Review` moves a Gate 2-origin `NEEDS_REVIEW` to
+  `REJECTED` or `BLOCKED`, naming who and why, in the append-only
+  `gate2_review_dispositions` ledger (at most one per content version; it must
+  answer the item's newest `REVIEW` while the item is in `NEEDS_REVIEW`) and in
+  `decision_log`. The 0035 exit guard is replaced to allow exactly the
+  recorded target. A disposed item is terminal (no further state change, no
+  re-insert in another state), can never reach `FINAL_COMPLIANCE`, and is never
+  authorizing (check 13). This supersedes the section 17 exclusion for the
+  Gate 2 `NEEDS_REVIEW` exit to `REJECTED`/`BLOCKED`; exits from `BLOCKED`
+  itself remain out of scope.
+
+**Threat model.**
+
+| Actor | Protection |
+|---|---|
+| Application code, bugs, ordinary manual SQL | Database triggers: append-only records and ledgers, write-once basis links, exit/insert guards, terminal dispositions, evaluation record required. These are guards against misuse, not a security boundary. |
+| Writer with unrestricted database access (can drop triggers, write any row) | Cannot make a failing item authorizing by forging compliance records, ledger rows or bindings: check 18 re-derives the result from current evidence. Cannot reopen a disposed item for publication while its disposition row exists. **Can** still forge the underlying evidence itself (asset verifications, decision_log provenance rows, brief metadata, media rows) consistently with a file on disk, or delete a disposition row after dropping its triggers -- the database cannot defend against its own administrator. |
+| Write access to code or the policy pack | Out of scope. |
