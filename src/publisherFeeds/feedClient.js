@@ -3,6 +3,7 @@ import { FEED_FAILURE, MAX_FEED_BYTES } from './constants.js';
 import { classifyRetrievalFailure } from './failureClass.js';
 import { parseFeedStrict } from './feedValidate.js';
 import { parsePublisherUrl } from './urlMatch.js';
+import { blockedLiteralHost, resolveSafeFetch, validateHostResolution, SSRF_BLOCKED } from '../network/ssrfGuard.js';
 
 const CONFIG_URL = new URL('../../config/publisher_feeds.json', import.meta.url);
 
@@ -96,21 +97,55 @@ export async function readBoundedText(res, { maxBytes = MAX_FEED_BYTES, signal }
  * Fetches and parses ONE authorized feed. Fails closed: any problem returns
  * { ok:false, reason } and the caller writes nothing.
  *
- * Request identity: exactly the plain Node `fetch` already used by the
- * Discovery RssSource and by the Owner-approved read-only probe: no custom
- * headers, no client substitution, no redirect following, no header or TLS
- * impersonation, no reader/proxy. A 3xx is reported, never followed.
- * The timeout covers the response body as well as the headers.
+ * Request identity: the plain Node transport already used by the Discovery
+ * RssSource: no custom headers, no client substitution, no redirect
+ * following, no header or TLS impersonation, no reader/proxy. A 3xx is
+ * reported, never followed. The timeout covers the response body as well as
+ * the headers.
+ *
+ * SSRF: literal private hosts are refused by policy, and the real global
+ * fetch is replaced by the shared pinned transport — hostname resolution is
+ * pre-checked, then the connection itself revalidates every resolved address
+ * and dials exactly the validated address (TLS verification and original
+ * hostname/SNI preserved). An injected `fetchImpl` is used unchanged only
+ * when it is a branded pinned transport or an explicitly declared test
+ * double (`markTestTransport`); any other implementation fails closed. It
+ * is never silently replaced by an unpinned fallback.
  */
-export async function fetchPublisherFeed(feed, { fetchImpl = fetch, timeoutMs = 15000, maxBytes = MAX_FEED_BYTES, now = () => new Date().toISOString() } = {}) {
+export async function fetchPublisherFeed(feed, {
+  fetchImpl = fetch,
+  timeoutMs = 15000,
+  maxBytes = MAX_FEED_BYTES,
+  now = () => new Date().toISOString(),
+  dnsLookup,
+} = {}) {
   if (!feed || typeof feed.feedUrl !== 'string') return fail(FEED_FAILURE.NOT_AUTHORIZED);
+  // SSRF defence in depth (§7.3): a literal private/loopback feed host is
+  // never fetched, even if an operator config lists it. Redirects are not
+  // followed on this path at all (3xx reported below).
+  if (blockedLiteralHost(feed.feedUrl)) return fail(FEED_FAILURE.NOT_AUTHORIZED, { reasonDetail: 'ssrf_blocked_host' });
+  // An unsafe (unbranded) transport fails closed as a result, preserving
+  // the caller contract (any problem -> {ok:false}, nothing written)
+  // instead of throwing past per-feed isolation.
+  let effectiveFetch;
+  try {
+    effectiveFetch = resolveSafeFetch(fetchImpl, { dnsLookup });
+  } catch (err) {
+    return fail(FEED_FAILURE.NOT_AUTHORIZED, { reasonDetail: 'ssrf_unsafe_transport', error: err?.message ?? String(err) });
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
   let text;
   let bytes;
   try {
-    res = await fetchImpl(feed.feedUrl, { signal: controller.signal, redirect: 'manual' });
+    // Pre-check only when the real pinned transport will be used: injected
+    // doubles must never trigger a resolver call. The pinned lookup below
+    // revalidates, so a changed resolution is still blocked at connect time.
+    if (fetchImpl === globalThis.fetch) {
+      await validateHostResolution(feed.feedUrl, { dnsLookup, signal: controller.signal });
+    }
+    res = await effectiveFetch(feed.feedUrl, { signal: controller.signal, redirect: 'manual' });
     if (res.status >= 300 && res.status < 400) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return fail(FEED_FAILURE.REDIRECT_NOT_FOLLOWED, { httpStatus: res.status });
@@ -123,6 +158,7 @@ export async function fetchPublisherFeed(feed, { fetchImpl = fetch, timeoutMs = 
     ({ text, bytes } = await readBoundedText(res, { maxBytes, signal: controller.signal }));
   } catch (err) {
     if (err instanceof FeedReadError) return fail(err.reason, { httpStatus: res?.status, ...err.extra });
+    if (err?.code === SSRF_BLOCKED) return fail(FEED_FAILURE.NOT_AUTHORIZED, { reasonDetail: 'ssrf_blocked_host', error: err.message });
     const aborted = err?.name === 'AbortError' || controller.signal.aborted;
     return fail(aborted ? FEED_FAILURE.TIMEOUT : FEED_FAILURE.NETWORK_ERROR, { error: err?.message ?? String(err) });
   } finally {

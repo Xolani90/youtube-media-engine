@@ -43,11 +43,23 @@ export class FallbackResearchSourceProvider extends ResearchSourceProvider {
    *   predictable order of magnitude alongside DuckDuckGoSearchProvider's
    *   own 10s default timeout, rather than leaving it unbounded.
    */
-  constructor({ primary, fallback, primaryTimeoutMs = 15000 }) {
+  constructor({ primary, fallback, primaryTimeoutMs = 15000, stampProviderId = false }) {
     super();
     this._primary = primary;
     this._fallback = fallback;
     this._primaryTimeoutMs = primaryTimeoutMs;
+    // Opt-in per-candidate origin stamping (enabled by the production
+    // selector): returned candidates gain providerId of the provider
+    // that actually produced them, so downstream date-trust/provenance
+    // logic sees the originating provider, not this composite wrapper.
+    this._stampProviderId = stampProviderId === true;
+  }
+
+  _stampCandidates(candidates, providerId) {
+    if (!this._stampProviderId || !Array.isArray(candidates)) return candidates;
+    return candidates.map((c) => (
+      c && typeof c === 'object' && !c.providerId ? { ...c, providerId } : c
+    ));
   }
 
   get id() {
@@ -90,12 +102,18 @@ export class FallbackResearchSourceProvider extends ResearchSourceProvider {
   async discoverCandidates(args) {
     const primaryResult = await this._discoverFromPrimaryWithTimeout(args);
     if (Array.isArray(primaryResult?.candidates) && primaryResult.candidates.length > 0) {
-      return primaryResult;
+      return {
+        ...primaryResult,
+        candidates: this._stampCandidates(primaryResult.candidates, this._primary.id),
+      };
     }
 
     const fallbackResult = await this._fallback.discoverCandidates(args);
     return {
-      candidates: Array.isArray(fallbackResult?.candidates) ? fallbackResult.candidates : [],
+      candidates: this._stampCandidates(
+        Array.isArray(fallbackResult?.candidates) ? fallbackResult.candidates : [],
+        this._fallback.id
+      ),
       failures: [
         ...(Array.isArray(primaryResult?.failures) ? primaryResult.failures : []),
         ...(Array.isArray(fallbackResult?.failures) ? fallbackResult.failures : [])

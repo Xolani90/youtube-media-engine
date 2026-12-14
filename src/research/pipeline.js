@@ -425,7 +425,7 @@ async function enrichEvidence({
       });
       newlyPersisted.push({
         acquired,
-        source: { id: sourceId, url: acquired.url, retrieval_status: acquired.status, role: roleResult.role, quality_tier: qualityTier, retrieved_at: new Date().toISOString(), notes: buildSourceProvenance(acquired) }
+        source: { id: sourceId, url: acquired.url, retrieval_status: acquired.status, role: roleResult.role, quality_tier: qualityTier, retrieved_at: new Date().toISOString(), notes: buildSourceProvenance(acquired), providerId: acquired.providerId ?? null }
       });
     }
     writeResearchCheckpoint(storage, {
@@ -674,7 +674,7 @@ async function runResearchBody({
       });
       publishedAtBySourceId.set(sourceId, acquired.publishedAt ?? null);
       contentBySourceId.set(sourceId, acquired.content);
-      persistedSources.push({ id: sourceId, url: acquired.url, retrieval_status: acquired.status, role: roleResult.role, quality_tier: qualityTier, retrieved_at: new Date().toISOString(), notes: buildSourceProvenance(acquired) });
+      persistedSources.push({ id: sourceId, url: acquired.url, retrieval_status: acquired.status, role: roleResult.role, quality_tier: qualityTier, retrieved_at: new Date().toISOString(), notes: buildSourceProvenance(acquired), providerId: acquired.providerId ?? null });
     }
       writeResearchCheckpoint(storage, {
         researchProjectId: project.id,
@@ -794,7 +794,7 @@ async function runResearchBody({
         const extraction = outcome.extraction;
         // Provider id + the candidate's own publication date. claimIdentity.js
         // trusts it only for specific providers and only to ground a month-only year.
-        const publicationContext = { providerId: sourceProvider?.id, publishedAt: publishedAtBySourceId.get(source.id) ?? null };
+        const publicationContext = { providerId: source.providerId ?? sourceProvider?.id, publishedAt: publishedAtBySourceId.get(source.id) ?? null };
         const extractedDecisionId = logDecision(storage, {
           runId, stage: RESEARCH_STAGE.CLAIM_EXTRACTION, subjectType: 'source', subjectId: source.id,
           decision: 'EXTRACTED', reason: `${extraction.claims.length}_claims_proposed`, provider: extraction.providerUsed,

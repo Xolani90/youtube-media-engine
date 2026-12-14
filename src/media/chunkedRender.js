@@ -169,18 +169,44 @@ export function preserveChunkEvidence({ chunkRoot, manifestPath, destDir }) {
   return out;
 }
 
+// The concat demuxer takes each file's declared duration from the MP4 edit
+// list, which ffmpeg rounds to the 1/1000 movie timescale. For a 24 fps chunk
+// whose exact length is, say, 56.833333 s, that rounding can shorten the file
+// by a few 1/12288 track ticks. The demuxer then offsets the next file by the
+// short value, producing a non-uniform packet interval at the boundary. An
+// explicit `duration` directive carries the exact frame-derived length, so the
+// demuxer offsets by whole frames and the concatenated timeline stays CFR.
+function formatConcatDuration(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new ChunkedRenderError('ASSEMBLY_DURATION_INVALID', String(seconds));
+  }
+  // The concat demuxer parses durations as microseconds; round to that grid so
+  // the directive cannot introduce a sub-microsecond bias of its own.
+  return (Math.round(value * 1e6) / 1e6).toFixed(6);
+}
+
 /** Pure: deterministic concat-demuxer list for already-encoded chunks. */
-export function buildAssemblyList(chunkPaths) {
+export function buildAssemblyList(chunkPaths, chunkDurations = null) {
   if (!Array.isArray(chunkPaths) || chunkPaths.length === 0) {
     throw new ChunkedRenderError('EMPTY_ASSEMBLY');
   }
+  if (chunkDurations != null && (!Array.isArray(chunkDurations) || chunkDurations.length !== chunkPaths.length)) {
+    throw new ChunkedRenderError('ASSEMBLY_DURATIONS_INVALID', `${chunkDurations?.length} != ${chunkPaths.length}`);
+  }
   const escape = (p) => p.replace(/'/g, "'\\''");
-  return chunkPaths.map((p) => `file '${escape(path.resolve(p))}'`).join('\n') + '\n';
+  const lines = [];
+  chunkPaths.forEach((p, i) => {
+    lines.push(`file '${escape(path.resolve(p))}'`);
+    const duration = chunkDurations?.[i];
+    if (duration != null) lines.push(`duration ${formatConcatDuration(duration)}`);
+  });
+  return lines.join('\n') + '\n';
 }
 
 /** Stream-copy concatenation in the given order. No re-encode; the caller owns cleanup. */
-export function assembleChunks({ chunkPaths, outputPath, listPath }) {
-  fs.writeFileSync(listPath, buildAssemblyList(chunkPaths), 'utf8');
+export function assembleChunks({ chunkPaths, chunkDurations = null, outputPath, listPath }) {
+  fs.writeFileSync(listPath, buildAssemblyList(chunkPaths, chunkDurations), 'utf8');
   try {
     runFfmpeg('concat_chunks', [
       '-y', '-f', 'concat', '-safe', '0', '-i', listPath,
@@ -231,12 +257,21 @@ function probeVideo(file) {
     throw new ChunkedRenderError('PROBE_INVALID', file);
   }
   const [num, den] = String(v.r_frame_rate ?? '0/1').split('/').map(Number);
+  const nbFrames = Number(v.nb_frames);
+  // The container's `format.duration` (and ffprobe's stream duration) reflect
+  // the edit list, which is quantised to the movie timescale. Derive the exact
+  // encoded length from the frame count and the rational frame rate instead.
+  const exactDurationSeconds = Number.isInteger(nbFrames) && nbFrames > 0 && num > 0 && den > 0
+    ? (nbFrames * den) / num
+    : null;
   return {
     codec: v.codec_name,
     width: v.width,
     height: v.height,
     fps: den ? num / den : 0,
     durationSeconds: duration,
+    exactDurationSeconds,
+    nbFrames: Number.isInteger(nbFrames) && nbFrames > 0 ? nbFrames : null,
     sizeBytes: Number(info.format?.size ?? 0)
   };
 }
@@ -338,6 +373,7 @@ export function renderSilentVideoChunked({
 
   let rendered = 0;
   let reused = 0;
+  const exactDurations = new Map();
   for (const chunk of chunks) {
     const file = `chunk-${String(chunk.index).padStart(3, '0')}.mp4`;
     const existing = manifest.chunks.find((c) => c.index === chunk.index);
@@ -347,6 +383,7 @@ export function renderSilentVideoChunked({
       const check = validateChunkEntry({ chunkRoot, entry: existing, expected });
       if (check.valid) {
         reused++;
+        exactDurations.set(chunk.index, check.probe?.exactDurationSeconds ?? null);
         onEvent?.({ event: 'chunk_reused', index: chunk.index, durationSeconds: chunk.durationSeconds });
         traceEvent('render.chunk.reused', { index: chunk.index, durationSeconds: chunk.durationSeconds });
         continue;
@@ -379,6 +416,7 @@ export function renderSilentVideoChunked({
         throw new ChunkedRenderError('CHUNK_DURATION_INVALID', `${probe.durationSeconds} != ${chunk.durationSeconds}`);
       }
       fs.renameSync(tmpPath, finalPath);
+      exactDurations.set(chunk.index, probe.exactDurationSeconds ?? null);
     } catch (err) {
       fs.rmSync(tmpPath, { force: true });
       fs.rmSync(srtPath, { force: true });
@@ -407,7 +445,8 @@ export function renderSilentVideoChunked({
     return path.join(chunkRoot, entry.file);
   });
   const assemblyList = path.join(chunkRoot, 'assembly.txt');
-  assembleChunks({ chunkPaths: ordered, outputPath, listPath: assemblyList });
+  const chunkDurations = chunks.map((c) => exactDurations.get(c.index) ?? null);
+  assembleChunks({ chunkPaths: ordered, chunkDurations, outputPath, listPath: assemblyList });
   traceEvent('render.chunks.assembled', { chunks: ordered.length, totalDurationSeconds });
   if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size <= 0) {
     throw new ChunkedRenderError('ASSEMBLY_MISSING', outputPath);

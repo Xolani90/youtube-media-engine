@@ -1,4 +1,5 @@
 import { ResearchSourceProvider } from '../../research/ResearchSourceProvider.js';
+import { resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 /**
  * Concrete 'tavily' ResearchSourceProvider (ADR-0015). One provider, one
@@ -99,10 +100,23 @@ export class TavilySearchProvider extends ResearchSourceProvider {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this._timeoutMs);
 
+    // R-4: the real global fetch becomes the DNS-pinned transport and any
+    // other implementation must be explicitly branded; manual redirects mean
+    // a 3xx is surfaced to the !res.ok failure below, never followed -- the
+    // Bearer key header and JSON body can never be re-sent elsewhere.
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch (err) {
+      clearTimeout(timer);
+      return { candidates: [], failures: [{ error: `Tavily transport refused: ${err?.message ?? String(err)}` }] };
+    }
+
     let res;
     try {
-      res = await this._fetch(this._baseUrl, {
+      res = await doFetch(this._baseUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json'

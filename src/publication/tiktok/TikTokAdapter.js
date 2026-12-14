@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { PublicationProvider } from '../PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS, CREDENTIAL_SCOPE, D6_INELIGIBLE_CANDIDATE } from '../constants.js';
+import { isSafeProviderSessionUrl, resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 // The only privacy_level values this adapter will ever send (TikTok
 // Content Posting API's post_info.privacy_level). Anything else fails
@@ -164,6 +165,29 @@ export class TikTokAdapter extends PublicationProvider {
 
   // --- Internal helpers (all TikTok-specific; never referenced outside this file) ---
 
+  /**
+   * Fixed TikTok API requests carry credentials (client_secret in the token
+   * body, Bearer access token on init/status). They must never follow a
+   * redirect: a 307/308 would re-send the credential to the redirect
+   * destination, and a 301/302/303 would silently change the request.
+   * Manual redirects make every 3xx an explicit failure, and the shared
+   * safe transport applies the pinned DNS contract.
+   */
+  async _apiFetch(url, options = {}) {
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_api_transport');
+    }
+    const res = await doFetch(url, { ...options, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel?.(); } catch { /* discard */ }
+      throw new ProviderExplicitError(`api_redirect_rejected_${res.status}`, { httpStatus: res.status });
+    }
+    return res;
+  }
+
   async _getAccessToken() {
     const { clientKey, clientSecret, refreshToken } = this._credentialsProvider();
     if (!clientKey || !clientSecret || !refreshToken) {
@@ -171,7 +195,7 @@ export class TikTokAdapter extends PublicationProvider {
       err.credentialScope = CREDENTIAL_SCOPE.LOCAL_CONFIG;
       throw err;
     }
-    const res = await this._fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+    const res = await this._apiFetch('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Cache-Control': 'no-cache' },
       body: new URLSearchParams({
@@ -206,7 +230,7 @@ export class TikTokAdapter extends PublicationProvider {
   }
 
   async _initUpload({ accessToken, request, privacyLevel, videoSize }) {
-    const res = await this._fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+    const res = await this._apiFetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -252,9 +276,22 @@ export class TikTokAdapter extends PublicationProvider {
   }
 
   async _putFile({ uploadUrl, filePath, fileSize }) {
+    if (!isSafeProviderSessionUrl(uploadUrl)) {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
+    // Session PUT goes through the shared pinned transport (DNS-pinned,
+    // manual redirects): a 3xx is returned to the status checks below as
+    // an explicit rejection, never followed with the file body elsewhere.
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
     const body = fs.readFileSync(filePath);
-    const res = await this._fetch(uploadUrl, {
+    const res = await doFetch(uploadUrl, {
       method: 'PUT',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'video/mp4',
         'Content-Length': String(fileSize),
@@ -346,7 +383,7 @@ export class TikTokAdapter extends PublicationProvider {
   }
 
   async _fetchStatus({ accessToken, publishId }) {
-    const res = await this._fetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
+    const res = await this._apiFetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,

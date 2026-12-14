@@ -2,6 +2,7 @@ import { RETRIEVAL_STATUS } from './constants.js';
 import { traceAsync, safeHost } from '../diagnostics/trace.js';
 import { assessContent, CONTENT_VERDICT } from './contentAssessment.js';
 import { readerFallbackBaseUrl, fetchViaReader } from './readerFallback.js';
+import { blockedLiteralHost, resolveSafeFetch } from '../network/ssrfGuard.js';
 
 // Sent on every article retrieval. Many publishers reject Node's default
 // (header-less) fetch with HTTP 403; a descriptive, browser-compatible
@@ -17,6 +18,46 @@ export const RETRIEVAL_REQUEST_HEADERS = Object.freeze({
 // `retryable: false` (status stays FAILED; acquisition.js skips retries).
 const NON_RETRYABLE_HTTP_STATUSES = Object.freeze([401, 403]);
 
+export const RETRIEVAL_MAX_BYTES = 10 * 1024 * 1024;
+const MAX_RETRIEVAL_REDIRECTS = 3;
+const REDIRECT_STATUSES = Object.freeze([301, 302, 303, 307, 308]);
+
+/**
+ * SSRF guard for article retrieval (§7.3): only http/https without embedded
+ * credentials, and never a literal private/loopback/link-local host — the
+ * URLs here originate from feed/search results, i.e. publisher-controlled
+ * strings, so they are treated as untrusted until validated per hop.
+ */
+function unsafeRetrievalUrl(urlString) {
+  let u;
+  try { u = new URL(urlString); } catch { return true; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  if (u.username !== '' || u.password !== '') return true;
+  return blockedLiteralHost(urlString) !== null;
+}
+
+export async function readBoundedRetrievalText(res, maxBytes) {
+  const tooLarge = () => { const e = new Error(`response exceeds ${maxBytes} byte limit`); e.code = 'RETRIEVAL_TOO_LARGE'; return e; };
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) { try { await reader.cancel(); } catch { /* discard */ } throw tooLarge(); }
+        chunks.push(Buffer.from(value));
+      }
+    } finally { reader.releaseLock?.(); }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw tooLarge();
+  return text;
+}
+
 /**
  * Deterministic HTTP retrieval + text extraction (Research Subsystem
  * Specification v0.3 S3). Deliberately NOT a pluggable provider — a plain
@@ -29,8 +70,8 @@ const NON_RETRYABLE_HTTP_STATUSES = Object.freeze([401, 403]);
  * @returns {Promise<{status: 'SUCCESS'|'FAILED'|'CONTENT_UNPARSEABLE', content: string|null, error: string|null, retryable?: false}>}
  *   `retryable: false` is present only on HTTP 401/403 FAILED results.
  */
-export async function retrieveSource(url, { fetchImpl = fetch, timeoutMs = 10000, readerBaseUrl = readerFallbackBaseUrl(), readerFetchImpl = fetch } = {}) {
-  const plain = await retrievePlain(url, { fetchImpl, timeoutMs });
+export async function retrieveSource(url, { fetchImpl = fetch, timeoutMs = 10000, maxBytes = RETRIEVAL_MAX_BYTES, readerBaseUrl = readerFallbackBaseUrl(), readerFetchImpl = fetch } = {}) {
+  const plain = await retrievePlain(url, { fetchImpl, timeoutMs, maxBytes });
   // Substantive plain content, or a hard failure (HTTP/network): no fallback.
   if (plain.status === RETRIEVAL_STATUS.SUCCESS || plain.status === RETRIEVAL_STATUS.FAILED) {
     return { ...plain, retrievalMethod: 'plain' };
@@ -56,58 +97,91 @@ export async function retrieveSource(url, { fetchImpl = fetch, timeoutMs = 10000
   return { ...plain, status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE, content: null, retrievalMethod: 'plain', fallback };
 }
 
-async function retrievePlain(url, { fetchImpl, timeoutMs }) {
-  let res;
+async function retrievePlain(url, { fetchImpl, timeoutMs, maxBytes }) {
+  if (unsafeRetrievalUrl(url)) {
+    return { status: RETRIEVAL_STATUS.FAILED, content: null, error: 'blocked unsafe retrieval URL' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // A single try/finally spans the whole timer lifetime. Every return —
+  // including the early redirect-rejection returns — and every thrown
+  // exception clears the timer, so a rejected redirect can no longer hold
+  // the event loop open for the configured timeout. Transport resolution
+  // is inside the try so an unsafe-transport refusal fails this source
+  // (FAILED result) instead of escaping per-source isolation and aborting
+  // the whole acquisition loop.
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      res = await traceAsync('research.retrieve.http.request', { host: safeHost(url) }, () => fetchImpl(url, { signal: controller.signal, headers: RETRIEVAL_REQUEST_HEADERS }), (r) => ({ status: r?.status }));
-    } finally {
-      clearTimeout(timer);
+    const doFetch = resolveSafeFetch(fetchImpl);
+    let res;
+    let current = url;
+    for (let hop = 0; ; hop++) {
+      res = await traceAsync('research.retrieve.http.request', { host: safeHost(current) }, () => doFetch(current, { signal: controller.signal, headers: RETRIEVAL_REQUEST_HEADERS, redirect: 'manual' }), (r) => ({ status: r?.status }));
+      const status = res?.status;
+      const location = typeof res?.headers?.get === 'function' ? res.headers.get('location') : null;
+      if (REDIRECT_STATUSES.includes(status) && location) {
+        try { await res.body?.cancel?.(); } catch { /* discard */ }
+        if (hop >= MAX_RETRIEVAL_REDIRECTS) {
+          return { status: RETRIEVAL_STATUS.FAILED, content: null, error: `HTTP ${status} (redirect limit)` };
+        }
+        let next;
+        try { next = new URL(location, current); } catch {
+          return { status: RETRIEVAL_STATUS.FAILED, content: null, error: 'invalid redirect location' };
+        }
+        if (unsafeRetrievalUrl(next.href)) {
+          return { status: RETRIEVAL_STATUS.FAILED, content: null, error: 'blocked unsafe retrieval URL' };
+        }
+        current = next.href;
+        continue;
+      }
+      break;
     }
+
+    if (!res.ok) {
+      const failure = { status: RETRIEVAL_STATUS.FAILED, content: null, error: `HTTP ${res.status}` };
+      if (NON_RETRYABLE_HTTP_STATUSES.includes(res.status)) failure.retryable = false;
+      return failure;
+    }
+
+    let raw;
+    try {
+      raw = await traceAsync('research.retrieve.http.body', { host: safeHost(current) }, () => readBoundedRetrievalText(res, maxBytes));
+    } catch (err) {
+      return { status: RETRIEVAL_STATUS.FAILED, content: null, error: err.message };
+    }
+    // The deadline covers the request/body only; content assessment below is
+    // local work. The finally still clears it on every early path.
+    clearTimeout(timer);
+
+    const contentType = typeof res.headers?.get === 'function' ? res.headers.get('content-type') : null;
+    const extracted = extractText(raw, contentType);
+    if (extracted === null) {
+      return { status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE, content: null, error: 'content could not be parsed into usable text' };
+    }
+
+    if (isGoogleNewsRssWrapperPage({ url: current, res, raw })) {
+      return {
+        status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE,
+        content: null,
+        error: 'Google News RSS article URL resolved to an unresolved wrapper/interstitial page, not publisher article content'
+      };
+    }
+
+    const assessment = assessContent(extracted);
+    if (assessment.verdict !== CONTENT_VERDICT.SUBSTANTIVE) {
+      return {
+        status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE,
+        content: null,
+        error: `retrieved content is ${assessment.verdict} (${assessment.reasons.join(',')}), not usable research text`,
+        contentAssessment: assessment
+      };
+    }
+
+    return { status: RETRIEVAL_STATUS.SUCCESS, content: extracted, error: null, contentAssessment: assessment };
   } catch (err) {
     return { status: RETRIEVAL_STATUS.FAILED, content: null, error: err.message };
+  } finally {
+    clearTimeout(timer);
   }
-
-  if (!res.ok) {
-    const failure = { status: RETRIEVAL_STATUS.FAILED, content: null, error: `HTTP ${res.status}` };
-    if (NON_RETRYABLE_HTTP_STATUSES.includes(res.status)) failure.retryable = false;
-    return failure;
-  }
-
-  let raw;
-  try {
-    raw = await traceAsync('research.retrieve.http.body', { host: safeHost(url) }, () => res.text());
-  } catch (err) {
-    return { status: RETRIEVAL_STATUS.FAILED, content: null, error: err.message };
-  }
-
-  const contentType = typeof res.headers?.get === 'function' ? res.headers.get('content-type') : null;
-  const extracted = extractText(raw, contentType);
-  if (extracted === null) {
-    return { status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE, content: null, error: 'content could not be parsed into usable text' };
-  }
-
-  if (isGoogleNewsRssWrapperPage({ url, res, raw })) {
-    return {
-      status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE,
-      content: null,
-      error: 'Google News RSS article URL resolved to an unresolved wrapper/interstitial page, not publisher article content'
-    };
-  }
-
-  const assessment = assessContent(extracted);
-  if (assessment.verdict !== CONTENT_VERDICT.SUBSTANTIVE) {
-    return {
-      status: RETRIEVAL_STATUS.CONTENT_UNPARSEABLE,
-      content: null,
-      error: `retrieved content is ${assessment.verdict} (${assessment.reasons.join(',')}), not usable research text`,
-      contentAssessment: assessment
-    };
-  }
-
-  return { status: RETRIEVAL_STATUS.SUCCESS, content: extracted, error: null, contentAssessment: assessment };
 }
 
 /**

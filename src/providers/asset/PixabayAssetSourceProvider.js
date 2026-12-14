@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { AssetSourceProvider, ASSET_FAILURE_KIND, assetAcquisitionFailure } from './AssetSourceProvider.js';
+import { resolveSafeFetch, blockedLiteralHost } from '../../network/ssrfGuard.js';
 
 // Pixabay rejects a search term longer than 100 characters with HTTP 400
 // (measured live: 100 chars -> 200, 101 chars -> 400). The provider returns
@@ -11,6 +13,40 @@ import { AssetSourceProvider, ASSET_FAILURE_KIND, assetAcquisitionFailure } from
 export const PIXABAY_MAX_QUERY_LENGTH = 100;
 // With a candidate screen the provider asks for a wider pool and picks the best-matching accepted hit; without one it keeps the minimal request.
 const SCREENED_PER_PAGE = 20;
+
+// PIXABAY-DOWNLOAD-001 hardening: download URLs come from the API response
+// (untrusted input). Only HTTPS URLs on the two Pixabay asset hosts this
+// integration actually uses are fetched — the bare host for /get/ links and
+// the CDN host for photo/video files (both present throughout this repo's
+// fixtures and the provider's own sample hits). Exact-match set, never a
+// suffix: a tampered response must not be able to widen the permitted host
+// set, and lookalikes (pixabay.com.evil.example, evilpixabay.com) fail.
+// The ceiling/timeout mirror the sibling Pexels provider; both are
+// overridable for tests. Downloads go through the shared pinned transport
+// (resolveSafeFetch) with manual, per-hop-revalidated redirects.
+export const PIXABAY_MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
+// R-A2 search bounds (mirrors Pexels): search JSON is streamed under an
+// actual-byte ceiling and one overall timeout; Content-Length is never trusted.
+export const PIXABAY_MAX_SEARCH_BYTES = 2 * 1024 * 1024;
+const DEFAULT_SEARCH_TIMEOUT_MS = 15_000;
+const SEARCH_ERROR_DETAIL_BYTES = 64 * 1024;
+const MAX_DOWNLOAD_REDIRECTS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+export const PIXABAY_DOWNLOAD_HOSTS = Object.freeze(new Set(['pixabay.com', 'cdn.pixabay.com']));
+
+export function isAllowedPixabayDownloadUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  if (u.username !== '' || u.password !== '') return false;
+  if (u.port !== '') return false;
+  const host = u.hostname.toLowerCase();
+  if (net.isIP(host.replace(/^\[|\]$/g, '')) !== 0) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return false;
+  if (blockedLiteralHost(u.href)) return false;
+  return PIXABAY_DOWNLOAD_HOSTS.has(host);
+}
 
 /**
  * Collapses whitespace and bounds the query to PIXABAY_MAX_QUERY_LENGTH,
@@ -96,18 +132,30 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
    * @param {() => string|undefined} [opts.apiKeyProvider] - defaults to reading PIXABAY_API_KEY from process.env.
    * @param {string} [opts.downloadDir] - local directory downloaded assets are written to. Defaults to a subdirectory of os.tmpdir().
    * @param {typeof fs} [opts.fsImpl] - injectable filesystem module for tests; defaults to node:fs.
+   * @param {number} [opts.downloadTimeoutMs] - download deadline (headers + body). Defaults to 60s.
+   * @param {number} [opts.maxDownloadBytes] - hard streaming size ceiling. Defaults to 150 MiB.
+   * @param {number} [opts.searchTimeoutMs] - search deadline (headers + body). Defaults to 15s.
+   * @param {number} [opts.maxSearchBytes] - search response streaming ceiling. Defaults to 2 MiB.
    */
   constructor({
     fetchImpl = fetch,
     apiKeyProvider = () => process.env.PIXABAY_API_KEY?.trim(),
     downloadDir = path.join(os.tmpdir(), 'ame-pixabay-assets'),
-    fsImpl = fs
+    fsImpl = fs,
+    downloadTimeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS,
+    maxDownloadBytes = PIXABAY_MAX_DOWNLOAD_BYTES,
+    searchTimeoutMs = DEFAULT_SEARCH_TIMEOUT_MS,
+    maxSearchBytes = PIXABAY_MAX_SEARCH_BYTES
   } = {}) {
     super();
     this._fetch = fetchImpl;
     this._apiKeyProvider = apiKeyProvider;
     this._downloadDir = downloadDir;
     this._fs = fsImpl;
+    this._downloadTimeoutMs = downloadTimeoutMs;
+    this._maxDownloadBytes = maxDownloadBytes;
+    this._searchTimeoutMs = searchTimeoutMs;
+    this._maxSearchBytes = maxSearchBytes;
   }
 
   get id() {
@@ -158,9 +206,22 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
         ? this._buildImageSearchUrl(apiKey, boundedQuery, screenHit ? SCREENED_PER_PAGE : 3)
         : this._buildVideoSearchUrl(apiKey, boundedQuery, screenHit ? SCREENED_PER_PAGE : 3);
 
+    // R-A2: search goes through the shared pinned transport with manual
+    // redirects and one timeout covering headers + body. An unbranded
+    // transport is refused before any request is made.
+    let doSearchFetch;
+    try {
+      doSearchFetch = resolveSafeFetch(this._fetch);
+    } catch (err) {
+      return fail(ASSET_FAILURE_KIND.NETWORK_FAILURE, { cause: `search transport refused: ${err?.message ?? String(err)}` });
+    }
+
     let res;
     try {
-      res = await this._fetch(searchUrl);
+      res = await doSearchFetch(searchUrl, {
+        signal: AbortSignal.timeout(this._searchTimeoutMs),
+        redirect: 'manual',
+      });
     } catch (err) {
       // Transport-level failure reaching Pixabay (timeout, DNS, connection).
       return fail(ASSET_FAILURE_KIND.NETWORK_FAILURE, { cause: `${err?.name ?? 'Error'}: ${err?.message ?? String(err)}${err?.cause ? ` (cause: ${err.cause.code ?? err.cause.message ?? String(err.cause)})` : ''}` });
@@ -180,8 +241,12 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
 
     let data;
     try {
-      data = await res.json();
+      const text = await this._readBoundedText(res, this._maxSearchBytes);
+      data = JSON.parse(text);
     } catch (err) {
+      if (err?.code === 'PIXABAY_SEARCH_TOO_LARGE') {
+        return fail(ASSET_FAILURE_KIND.MALFORMED_RESPONSE, { status: res.status, cause: err.message });
+      }
       return fail(ASSET_FAILURE_KIND.MALFORMED_RESPONSE, { status: res.status, cause: 'response body is not valid JSON' });
     }
 
@@ -257,14 +322,61 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
     };
   }
 
-  /** Short, best-effort excerpt of a non-OK response body (Pixabay explains 400s in plain text). */
+  /**
+   * Read a response body as UTF-8 text under an actual-byte ceiling.
+   * Streaming preferred (production pinned fetch always provides a body
+   * stream); text() fallback for stream-less doubles, still length-checked;
+   * json()-only doubles are serialized with a length check. Throws a coded
+   * PIXABAY_SEARCH_TOO_LARGE error on overflow.
+   */
+  async _readBoundedText(res, maxBytes) {
+    const tooLarge = () => {
+      const e = new Error(`Pixabay search response exceeds ${maxBytes} byte limit`);
+      e.code = 'PIXABAY_SEARCH_TOO_LARGE';
+      return e;
+    };
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try { await reader.cancel(); } catch { /* discard */ }
+            throw tooLarge();
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        try { reader.releaseLock?.(); } catch { /* ignore */ }
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    }
+    // No stream: prefer json() over text() — several test doubles define
+    // text() as a lossy String(body) alongside a correct json(), while
+    // production Responses always take the stream path above. Text-only
+    // doubles (XML helpers) fall through to text().
+    if (typeof res.json === 'function') {
+      const body = await res.json();
+      const text = typeof body === 'string' ? body : JSON.stringify(body);
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) throw tooLarge();
+      return text;
+    }
+    if (typeof res.text === 'function') {
+      const text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) throw tooLarge();
+      return text;
+    }
+    throw new Error('response body could not be read');
+  }
+
+  /** Short, best-effort excerpt of a non-OK response body (Pixabay explains 400s in plain text), bounded-read. */
   async _readErrorBody(res) {
     try {
-      if (typeof res.text === 'function') return String(await res.text()).slice(0, 200);
-      if (typeof res.json === 'function') {
-        const body = await res.json();
-        return typeof body === 'string' ? body.slice(0, 200) : JSON.stringify(body).slice(0, 200);
-      }
+      return (await this._readBoundedText(res, SEARCH_ERROR_DETAIL_BYTES)).slice(0, 200);
     } catch {
       // Body is optional diagnostic detail only.
     }
@@ -298,43 +410,152 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
    * webformatURL if largeImageURL is somehow absent.
    */
   _selectImageCandidate(hit) {
-    const url = hit.largeImageURL ?? hit.webformatURL ?? null;
+    const url = [hit.largeImageURL, hit.webformatURL]
+      .find((u) => typeof u === 'string' && isAllowedPixabayDownloadUrl(u)) ?? null;
     if (!url) return null;
     return { url, pageURL: hit.pageURL ?? null };
   }
 
-  /** Prefers medium, then falls back through small/tiny/large. */
+  /** Prefers medium, then falls back through small/tiny/large. Only allowlisted HTTPS rendition URLs are candidates. */
   _selectVideoCandidate(hit) {
     const videos = hit.videos ?? {};
     const rendition =
-      [videos.medium, videos.small, videos.tiny, videos.large].find((v) => v && v.url) ?? null;
+      [videos.medium, videos.small, videos.tiny, videos.large]
+        .find((v) => v && typeof v.url === 'string' && isAllowedPixabayDownloadUrl(v.url)) ?? null;
     if (!rendition) return null;
     return { url: rendition.url, pageURL: hit.pageURL ?? null };
   }
 
-  /** Returns { location, checksum } or { failure: '<reason>', status? } -- never null. */
-  async _downloadAsset(url, assetType) {
-    let res;
+  /**
+   * Stream a response body to a temp file under the hard byte ceiling,
+   * hashing incrementally (R-A1: no whole-body buffering — peak memory is
+   * one chunk, not ~2x the asset size). Streaming is preferred
+   * (production pinned fetch always provides a body stream); whole-body
+   * fallbacks exist only for injected test doubles without a stream and
+   * are still length-checked before anything is written. On success the
+   * temp file is atomically renamed to finalPath (same directory) and
+   * { checksum, bytes } returned; on any failure the temp file is removed
+   * and a coded error thrown (TOO_LARGE / WRITE_FAILED / READ_FAILED or a
+   * plain read error). An empty body yields { empty: true } with no file.
+   */
+  async _streamBodyToTempFile(res, finalPath) {
+    const tempPath = path.join(this._downloadDir, `.download-${crypto.randomUUID()}.part`);
+    let fd;
     try {
-      res = await this._fetch(url);
-    } catch (err) {
-      return { failure: `download request failed: ${err?.name ?? 'Error'}: ${err?.message ?? String(err)}` };
-    }
-    if (!res.ok) {
-      return { failure: `download returned HTTP ${res.status}`, status: res.status };
-    }
-
-    let buffer;
-    try {
-      const arrayBuffer = await res.arrayBuffer();
-      buffer = Buffer.from(arrayBuffer);
+      this._fs.mkdirSync(this._downloadDir, { recursive: true });
+      fd = this._fs.openSync(tempPath, 'wx');
     } catch {
-      return { failure: 'download body could not be read', status: res.status };
+      try { this._fs.rmSync(tempPath, { force: true }); } catch { /* best effort */ }
+      const e = new Error('downloaded asset could not be written to disk');
+      e.code = 'WRITE_FAILED';
+      throw e;
     }
+    const hash = crypto.createHash('sha256');
+    let total = 0;
+    const fail = async (code, message) => {
+      const e = new Error(message);
+      e.code = code;
+      throw e;
+    };
+    const cleanupTemp = () => {
+      try { this._fs.closeSync(fd); } catch { /* ignore */ }
+      try { this._fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
+    };
+    const writeChunk = (buf) => {
+      try {
+        let written = 0;
+        while (written < buf.length) {
+          written += this._fs.writeSync(fd, buf, written, buf.length - written);
+        }
+      } catch {
+        const e = new Error('downloaded asset could not be written to disk');
+        e.code = 'WRITE_FAILED';
+        throw e;
+      }
+      hash.update(buf);
+      total += buf.length;
+    };
+    try {
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            if (total + chunk.length > this._maxDownloadBytes) {
+              try { await reader.cancel(); } catch { /* discard */ }
+              await fail('TOO_LARGE', 'downloaded body exceeds the size ceiling');
+            }
+            writeChunk(chunk);
+          }
+        } finally {
+          try { reader.releaseLock?.(); } catch { /* ignore */ }
+        }
+      } else if (typeof res.arrayBuffer === 'function') {
+        const buffer = Buffer.from(await res.arrayBuffer());
+        if (buffer.length > this._maxDownloadBytes) await fail('TOO_LARGE', 'downloaded body exceeds the size ceiling');
+        if (buffer.length > 0) writeChunk(buffer);
+      } else if (typeof res.text === 'function') {
+        const buffer = Buffer.from(await res.text(), 'utf8');
+        if (buffer.length > this._maxDownloadBytes) await fail('TOO_LARGE', 'downloaded body exceeds the size ceiling');
+        if (buffer.length > 0) writeChunk(buffer);
+      } else {
+        await fail('READ_FAILED', 'download body could not be read');
+      }
+    } catch (err) {
+      cleanupTemp();
+      if (err?.code === 'TOO_LARGE' || err?.code === 'READ_FAILED') throw err;
+      if (err?.message === 'downloaded body exceeds the size ceiling') {
+        const e = new Error(err.message);
+        e.code = 'TOO_LARGE';
+        throw e;
+      }
+      throw err;
+    }
+    try {
+      this._fs.closeSync(fd);
+    } catch {
+      try { this._fs.rmSync(tempPath, { force: true }); } catch { /* best effort */ }
+      const e = new Error('downloaded asset could not be written to disk');
+      e.code = 'WRITE_FAILED';
+      throw e;
+    }
+    if (total === 0) {
+      try { this._fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
+      return { empty: true };
+    }
+    try {
+      this._fs.renameSync(tempPath, finalPath);
+    } catch {
+      try { this._fs.rmSync(tempPath, { force: true }); } catch { /* best effort */ }
+      const e = new Error('downloaded asset could not be written to disk');
+      e.code = 'WRITE_FAILED';
+      throw e;
+    }
+    return { checksum: hash.digest('hex'), bytes: total };
+  }
 
-    if (!buffer || buffer.length === 0) {
-      // Never leave an empty/corrupt file behind, and never return one.
-      return { failure: 'downloaded body was empty', status: res.status };
+  /**
+   * Returns { location, checksum } or { failure: '<reason>', status? } -- never null.
+   * The URL is re-validated here (defence in depth beyond candidate
+   * selection), fetched only through the shared safe transport
+   * (resolveSafeFetch: real fetch becomes the DNS-pinned transport;
+   * unbranded custom transports fail closed as a failure result), with
+   * manual redirects re-validated per hop, a bounded timeout covering
+   * headers + body, and a streaming byte ceiling. The body streams to a
+   * temp file under the ceiling with incremental hashing and is atomically
+   * promoted only on complete success; any failure removes the temp file.
+   */
+  async _downloadAsset(url, assetType) {
+    if (!isAllowedPixabayDownloadUrl(url)) {
+      return { failure: 'download URL is not an allowed Pixabay HTTPS host' };
+    }
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch (err) {
+      return { failure: `download transport refused: ${err?.message ?? String(err)}` };
     }
 
     const ext = assetType === 'image' ? 'jpg' : 'mp4';
@@ -343,12 +564,57 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
       `pixabay-${crypto.randomUUID()}.${ext}`
     );
 
-    try {
-      this._fs.mkdirSync(this._downloadDir, { recursive: true });
-      this._fs.writeFileSync(filePath, buffer);
-    } catch {
-      this._safeCleanup(filePath);
-      return { failure: 'downloaded asset could not be written to disk' };
+    let streamed;
+    let current = url;
+    for (let hop = 0; ; hop++) {
+      let res;
+      try {
+        res = await doFetch(current, {
+          signal: AbortSignal.timeout(this._downloadTimeoutMs),
+          redirect: 'manual',
+        });
+      } catch (err) {
+        return { failure: `download request failed: ${err?.name ?? 'Error'}: ${err?.message ?? String(err)}` };
+      }
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const location = typeof res.headers?.get === 'function' ? res.headers.get('location') : null;
+        try { await res.body?.cancel?.(); } catch { /* discard */ }
+        if (!location || hop >= MAX_DOWNLOAD_REDIRECTS) {
+          return { failure: `download returned HTTP ${res.status}`, status: res.status };
+        }
+        let next;
+        try {
+          next = new URL(location, current);
+        } catch {
+          return { failure: 'download redirect location was invalid', status: res.status };
+        }
+        if (!isAllowedPixabayDownloadUrl(next.href)) {
+          return { failure: 'download redirect to an unapproved host', status: res.status };
+        }
+        current = next.href;
+        continue;
+      }
+      if (!res.ok) {
+        return { failure: `download returned HTTP ${res.status}`, status: res.status };
+      }
+      try {
+        streamed = await this._streamBodyToTempFile(res, filePath);
+      } catch (err) {
+        if (err?.code === 'TOO_LARGE') {
+          return { failure: 'downloaded body exceeds the size ceiling', status: res.status };
+        }
+        if (err?.code === 'WRITE_FAILED') {
+          return { failure: 'downloaded asset could not be written to disk' };
+        }
+        return { failure: 'download body could not be read', status: res.status };
+      }
+      break;
+    }
+
+    if (streamed?.empty) {
+      // Never leave an empty/corrupt file behind, and never return one.
+      // (_streamBodyToTempFile already removed the temp file.)
+      return { failure: 'downloaded body was empty' };
     }
 
     let stat;
@@ -363,8 +629,7 @@ export class PixabayAssetSourceProvider extends AssetSourceProvider {
       return { failure: 'downloaded asset is empty on disk' };
     }
 
-    const checksum = crypto.createHash('sha256').update(buffer).digest('hex');
-    return { location: filePath, checksum };
+    return { location: filePath, checksum: streamed.checksum };
   }
 
   _safeCleanup(filePath) {

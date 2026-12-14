@@ -14,6 +14,8 @@ export function buildSourceProvenance(acquired, { retrievedAt = new Date().toISO
       snippet: acquired.snippet ?? null,
       publishedAt: acquired.publishedAt ?? null,
       ...(acquired.discoveryQueryType ? { discovery_query_type: acquired.discoveryQueryType } : {}),
+      ...(acquired.providerId ? { provider_id: acquired.providerId } : {}),
+      ...(acquired.sourceWrapperUrl ? { source_wrapper_url: acquired.sourceWrapperUrl } : {}),
       publishedAtProvenance: acquired.publishedAt ? 'provider_reported_unverified' : null
     },
     retrieval: {

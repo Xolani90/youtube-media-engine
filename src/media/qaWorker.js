@@ -198,6 +198,27 @@ const ratMul = (a, b) => rational(a.num * b.num, a.den * b.den);
 const ratDiv = (a, b) => (b.num === 0n ? null : rational(a.num * b.den, a.den * b.num));
 const ratInt = (n) => ({ num: BigInt(n), den: BIG_ONE });
 
+/** Validate and convert duration_ts without losing integer precision. */
+export function validateDurationTsValue(v) {
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v) || v <= 0) {
+      return { valid: false, bigInt: null };
+    }
+    return { valid: true, bigInt: BigInt(v) };
+  }
+
+  if (typeof v !== 'string' || !/^\d+$/.test(v)) {
+    return { valid: false, bigInt: null };
+  }
+
+  try {
+    const parsed = BigInt(v);
+    if (parsed <= 0n) return { valid: false, bigInt: null };
+    return { valid: true, bigInt: parsed };
+  } catch {
+    return { valid: false, bigInt: null };
+  }
+}
 /** Exact duration-to-tick conversion: durationSeconds / (tbNum/tbDen). */
 export function durationToTicks(durationValue, timeBaseValue) {
   const duration = parseRational(durationValue);
@@ -221,6 +242,21 @@ function terminatingDecimal(a) {
   if (places === 0) return `${neg ? '-' : ''}${digits}`;
   const i = digits.length - places;
   return `${neg ? '-' : ''}${digits.slice(0, i)}.${digits.slice(i)}`;
+}
+
+/**
+ * FFmpeg expression constant for an exact rational.
+ *
+ * A terminating rational is rendered exactly as a decimal. A non-terminating
+ * rational (for example 511/24, where the denominator retains a factor of 3)
+ * is rendered as an exact rational expression instead of being rounded away.
+ * FFmpeg evaluates the expression in double precision at runtime; the
+ * authoritative duration/endpoint checks remain exact rational arithmetic.
+ */
+function expressionConstant(a) {
+  if (!a || a.den <= 0n) return null;
+  const decimal = terminatingDecimal(a);
+  return decimal !== null ? decimal : `(${a.num}/${a.den})`;
 }
 
 /**
@@ -648,96 +684,140 @@ export function analyzeMediaQa(filePath, {
       noteUnavailable('single_colour', 'NO_VIDEO_STREAM');
     } else {
       // Exact duration and timebase. No Number/Math.round is used in authoritative values.
-      const durationStream = parseDecimalRational(vs.duration);
-      const durationFormat = parseDecimalRational(probe.format?.duration);
-      const positive = (v) => v && ratCmp(v, ratInt(0)) > 0;
-      const durationExact = positive(durationStream) ? durationStream : (positive(durationFormat) ? durationFormat : null);
-      const durationSource = positive(durationStream) ? 'stream' : (positive(durationFormat) ? 'format_fallback' : null);
       const tbExact = parseRational(vs.time_base);
 
-      if (!durationExact || !tbExact || tbExact.num <= 0n) {
-        noteUnavailable('single_colour', !durationExact ? 'DURATION_UNKNOWN' : 'TIMEBASE_UNKNOWN');
+      if (!tbExact || tbExact.num <= 0n) {
+        noteUnavailable('single_colour', 'TIMEBASE_UNKNOWN');
       } else {
-        // Counting decoded frames decodes the WHOLE stream, exactly like the
-        // analysis pass. It must use the analysis budget: the 30 s probe budget
-        // is only enough for metadata and silently times out on long-form
-        // (measured 59 s for a 596 s / 14,306-frame artefact).
-        const frameCount = countDecodedFrames(runner, ffprobePath, filePath, timeouts.analysis);
-        if (frameCount.failure) {
-          noteUnavailable('single_colour', frameCount.failure);
-        } else {
-          const totalTicks = durationToTicks(durationExact, tbExact);
-          const Sseconds = ratDiv(durationExact, ratInt(n));
-          const Hseconds = ratDiv(Sseconds, ratInt(2));
-          const EPS_Q = ratDiv(ratInt(1), ratInt(EPS_Q_DEN));
-          const EPS_Tseconds = ratMul(EPS_Q, Sseconds);
-          const sStr = terminatingDecimal(Sseconds);
-          const hStr = terminatingDecimal(Hseconds);
-          const epsTStr = terminatingDecimal(EPS_Tseconds);
+        // Retrieve duration_ts as text. JSON.parse may lose precision for
+        // integer values larger than Number.MAX_SAFE_INTEGER.
+        const durationArgs = [
+          '-v', 'error',
+          '-select_streams', 'v:0',
+          '-show_entries', 'stream=duration_ts',
+          '-of', 'default=noprint_wrappers=1:nokey=1',
+          filePath
+        ];
+        report.methods.duration_ts_probe =
+          `${path.basename(ffprobePath)} ${durationArgs.slice(0, -1).join(' ')} <file>`;
 
-          if (!totalTicks || !sStr || !hStr || !epsTStr) {
-            noteUnavailable('single_colour', 'NON_TERMINATING_DECIMAL');
+        const durationResult = runner(ffprobePath, durationArgs, {
+          timeoutMs: timeouts.probe
+        });
+        const durationProbeFailure = runFailure(durationResult);
+
+        let totalTicks = null;
+        let durationTsValid = false;
+
+        if (durationProbeFailure) {
+          noteUnavailable('single_colour', 'DURATION_TS_PROBE_FAILED');
+        } else {
+          const durationText = String(durationResult.stdout ?? '').trim();
+
+          if (durationText === '' || durationText === 'N/A') {
+            noteUnavailable('single_colour', 'DURATION_UNKNOWN');
           } else {
-            // Greedy midpoint selection: select the first frame at/after H, then the first frame in
-            // each subsequent window. The final `)` closes gt(...); EPS_Q is exactly 1/1e9.
-            const bin = `isnan(prev_selected_t)*gte(t+${epsTStr},${hStr})+gt(floor((t+${hStr})/${sStr}+1/${EPS_Q_DEN}),floor((prev_selected_t+${hStr})/${sStr}+1/${EPS_Q_DEN}))`;
-            const vf = `setpts=PTS-STARTPTS,showinfo=checksum=0,select='${bin}',scale=${w}:${h},format=rgb24,showinfo=checksum=1`;
-            report.methods.single_colour = {
-              video_filter: vf,
-              select_expression: bin,
-              framehash: 'SHA256',
-              duration_source: durationSource,
-              time_base: vs.time_base ?? null,
-              total_duration_ticks: `${totalTicks.num}/${totalTicks.den}`,
-              binding: 'sha256-over-exact-raw-frames-vs-fd3-records',
-              completion: 'measured-decoded-frame-count-plus-progress-end-plus-strict-showinfo-plus-uniform-CFR-endpoint',
-              frame_count_source: 'ffprobe -count_frames (measured decoded frames, not container nb_frames)',
-              terminal_evidence: 'ffmpeg -progress pipe:4 progress=end'
-            };
-            // One pass, no -frames:v: the whole decoded timeline reaches the upstream showinfo before select.
-            // fd3 carries SHA-256 framehash records; fd4 carries the documented terminal progress marker;
-            // fd1 carries the exact raw RGB24 frames they must bind to.
-            const args = ['-hide_banner', '-nostats', '-nostdin', '-progress', 'pipe:4', '-i', filePath,
-              '-map', '0:v:0', '-an',
-              '-vf', vf,
-              '-c:v', 'rawvideo', '-pix_fmt', 'rgb24',
-              // Without passthrough the encoder duplicates selected frames to a CFR grid, breaking 1:1
-              // showinfo PTS -> raw frame -> framehash record correspondence.
-              '-fps_mode', 'passthrough',
-              '-f', 'tee',
-              '[f=rawvideo]pipe:1|[f=framehash:hash=sha256]pipe:3'];
-            const r = runner(ffmpegPath, args, { timeoutMs: timeouts.analysis, encoding: null });
-            const f = runFailure(r);
-            if (f) {
-              noteUnavailable('single_colour', f);
+            const tsValidation = validateDurationTsValue(durationText);
+
+            if (!tsValidation.valid) {
+              noteUnavailable('single_colour', 'INVALID_DURATION_TS');
             } else {
-              const verified = verifySingleColourEvidence({
-                stderr: r.stderr,
-                framehash: r.output4, // defaultRunner exposes fd3 as output4; never r.output[3].
-                rawFrames: r.stdout,
-                progress: r.output5, // defaultRunner exposes fd4 progress as output5.
-                totalTicks,
-                timeBase: tbExact,
-                sampleFrames: n,
-                width: w,
-                height: h,
-                shift: scTh.quantise_shift,
-                expectedFrameCount: frameCount.count
-              });
-              if (!verified.ok) {
-                noteUnavailable('single_colour', verified.reason);
+              durationTsValid = true;
+              totalTicks = ratInt(tsValidation.bigInt);
+            }
+          }
+        }
+
+        // Do not decode the whole stream unless authoritative duration
+        // metadata has been obtained and validated.
+        if (totalTicks !== null) {
+          const frameCount = countDecodedFrames(
+            runner, ffprobePath, filePath, timeouts.analysis
+          );
+
+          if (frameCount.failure) {
+            noteUnavailable('single_colour', frameCount.failure);
+          } else {
+            const exactDurationSeconds = ratMul(totalTicks, tbExact);
+            const Sseconds = ratDiv(exactDurationSeconds, ratInt(n));
+            const Hseconds = Sseconds
+              ? ratDiv(Sseconds, ratInt(2))
+              : null;
+            const EPS_Q = ratDiv(ratInt(1), ratInt(EPS_Q_DEN));
+            const EPS_Tseconds = Sseconds
+              ? ratMul(EPS_Q, Sseconds)
+              : null;
+
+            const sStr = Sseconds ? expressionConstant(Sseconds) : null;
+            const hStr = Hseconds ? expressionConstant(Hseconds) : null;
+            const epsTStr = EPS_Tseconds
+              ? expressionConstant(EPS_Tseconds)
+              : null;
+
+            if (!sStr || !hStr || !epsTStr) {
+              noteUnavailable('single_colour', 'NON_TERMINATING_DECIMAL');
+            } else {
+              // Greedy midpoint selection: select the first frame at/after H, then the first frame in
+              // each subsequent window. The final `)` closes gt(...); EPS_Q is exactly 1/1e9.
+              const bin = `isnan(prev_selected_t)*gte(t+${epsTStr},${hStr})+gt(floor((t+${hStr})/${sStr}+1/${EPS_Q_DEN}),floor((prev_selected_t+${hStr})/${sStr}+1/${EPS_Q_DEN}))`;
+              const vf = `setpts=PTS-STARTPTS,showinfo=checksum=0,select='${bin}',scale=${w}:${h},format=rgb24,showinfo=checksum=1`;
+              report.methods.single_colour = {
+                video_filter: vf,
+                select_expression: bin,
+                framehash: 'SHA256',
+                duration_source: durationTsValid ? 'duration_ts' : null,
+                time_base: vs.time_base ?? null,
+                total_duration_ticks: `${totalTicks.num}/${totalTicks.den}`,
+                binding: 'sha256-over-exact-raw-frames-vs-fd3-records',
+                completion: 'measured-decoded-frame-count-plus-progress-end-plus-strict-showinfo-plus-uniform-CFR-endpoint',
+                frame_count_source: 'ffprobe -count_frames (measured decoded frames, not container nb_frames)',
+                terminal_evidence: 'ffmpeg -progress pipe:4 progress=end'
+              };
+              // One pass, no -frames:v: the whole decoded timeline reaches the upstream showinfo before select.
+              // fd3 carries SHA-256 framehash records; fd4 carries the documented terminal progress marker;
+              // fd1 carries the exact raw RGB24 frames they must bind to.
+              const args = ['-hide_banner', '-nostats', '-nostdin', '-progress', 'pipe:4', '-i', filePath,
+                '-map', '0:v:0', '-an',
+                '-vf', vf,
+                '-c:v', 'rawvideo', '-pix_fmt', 'rgb24',
+                // Without passthrough the encoder duplicates selected frames to a CFR grid, breaking 1:1
+                // showinfo PTS -> raw frame -> framehash record correspondence.
+                '-fps_mode', 'passthrough',
+                '-f', 'tee',
+                '[f=rawvideo]pipe:1|[f=framehash:hash=sha256]pipe:3'];
+              const r = runner(ffmpegPath, args, { timeoutMs: timeouts.analysis, encoding: null });
+              const f = runFailure(r);
+              if (f) {
+                noteUnavailable('single_colour', f);
               } else {
-                report.single_colour.ran = true;
-                report.single_colour.frames_sampled = verified.framehashCount;
-                report.single_colour.worst_ratio = round(verified.worstRatio, 4);
-                report.single_colour.worst_time_seconds = round(verified.worstTimeSeconds, 3);
-                report.single_colour.flagged = verified.worstRatio > scTh.threshold;
-                report.single_colour.binding_verified = true;
-                report.single_colour.scan_frame_count = verified.scanFrameCount;
-                report.single_colour.expected_frame_count = verified.expectedFrameCount;
-                report.single_colour.selected_pts = verified.selectedPts;
-                report.single_colour.window_labels = verified.labels;
-                report.single_colour.frame_bytes = verified.frameBytes;
+                const verified = verifySingleColourEvidence({
+                  stderr: r.stderr,
+                  framehash: r.output4, // defaultRunner exposes fd3 as output4; never r.output[3].
+                  rawFrames: r.stdout,
+                  progress: r.output5, // defaultRunner exposes fd4 progress as output5.
+                  totalTicks,
+                  timeBase: tbExact,
+                  sampleFrames: n,
+                  width: w,
+                  height: h,
+                  shift: scTh.quantise_shift,
+                  expectedFrameCount: frameCount.count
+                });
+                if (!verified.ok) {
+                  noteUnavailable('single_colour', verified.reason);
+                } else {
+                  report.single_colour.ran = true;
+                  report.single_colour.frames_sampled = verified.framehashCount;
+                  report.single_colour.worst_ratio = round(verified.worstRatio, 4);
+                  report.single_colour.worst_time_seconds = round(verified.worstTimeSeconds, 3);
+                  report.single_colour.flagged = verified.worstRatio > scTh.threshold;
+                  report.single_colour.binding_verified = true;
+                  report.single_colour.scan_frame_count = verified.scanFrameCount;
+                  report.single_colour.expected_frame_count = verified.expectedFrameCount;
+                  report.single_colour.selected_pts = verified.selectedPts;
+                  report.single_colour.window_labels = verified.labels;
+                  report.single_colour.frame_bytes = verified.frameBytes;
+                }
               }
             }
           }

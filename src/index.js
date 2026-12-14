@@ -1,12 +1,15 @@
 import { pathToFileURL } from 'node:url';
 import { createStorage } from './storage/index.js';
 import { LLMRouter, isLlmProviderFailure } from './providers/llm/router.js';
+import { CostTracker } from './state/CostTracker.js';
+import { SQLITE_IMMEDIATE_BRAND } from './storage/StorageDriver.js';
 import { detectContradiction as detectContradictionProd } from './research/contradictionDetector.js';
 import { RssSource } from './providers/opportunity/RssSource.js';
 import { PixabayAssetSourceProvider } from './providers/asset/PixabayAssetSourceProvider.js';
 import { TavilySearchProvider } from './providers/research/TavilySearchProvider.js';
 import { GoogleNewsRssSearchProvider } from './providers/research/GoogleNewsRssSearchProvider.js';
 import { DuckDuckGoSearchProvider } from './providers/research/DuckDuckGoSearchProvider.js';
+import { GdeltSearchProvider } from './providers/research/GdeltSearchProvider.js';
 import { FallbackResearchSourceProvider } from './providers/research/FallbackResearchSourceProvider.js';
 import { runDiscoveryPipeline } from './discovery/pipeline.js';
 import { runAutonomousOperation } from './autonomous/runner.js';
@@ -38,6 +41,31 @@ export const RUN_FAILED_DECISION = 'RUN_FAILED';
  * Human-readable stop reason for ANY thrown value. An Error keeps its message exactly as before; a primitive
  * or a message-less object is described instead of becoming NULL, and null/undefined never throw here.
  */
+/**
+ * Production cost wiring (§5.1, V-01): builds the CostTracker every
+ * production LLM call must account through. Atomic storage is REQUIRED
+ * when this entrypoint owns the storage (the real deployment path) or
+ * the supplied storage supports transactionImmediate (real driver);
+ * test doubles injected by callers without it keep the legacy fallback.
+ * On real-driver storage, abandoned reservations from prior processes
+ * are marked RECOVERY_REQUIRED at startup (amounts retained, never
+ * silently released). Exported for tests; used by the entrypoint below.
+ */
+export function buildProductionCostTracker(storage, { ownsStorage = false } = {}) {
+  const brandedAtomic = Object.prototype.hasOwnProperty.call(storage ?? {}, SQLITE_IMMEDIATE_BRAND)
+    && storage?.[SQLITE_IMMEDIATE_BRAND] === true && typeof storage?.transactionImmediate === 'function';
+  const requireAtomicStorage = ownsStorage === true || brandedAtomic;
+  const costTracker = new CostTracker(storage, config.costLimits, { requireAtomicStorage });
+  if (typeof storage?.all === 'function' && brandedAtomic) {
+    const integrity = costTracker.verifyAccountingLedgerIntegrity();
+    if (!integrity.ok) {
+      throw new Error(`CostTracker: accounting ledger integrity check failed at startup (fail-closed): ${integrity.reason} (event ${integrity.brokenAtEventId ?? '?'})`);
+    }
+    costTracker.recoverAbandonedReservations({ olderThanIso: new Date().toISOString() });
+  }
+  return costTracker;
+}
+
 export function describeThrown(err) {
   try {
     if (err !== null && typeof err === 'object' && typeof err.message === 'string') return err.message;
@@ -71,10 +99,15 @@ export function classifyRunFailure(err) {
  * default, so a fresh checkout with no Tavily key still gets a working
  * Research source provider instead of crashing on
  * `provider.discoverCandidates` the way an undefined sourceProvider did
- * before ADR-0015's TavilySearchProvider wiring. GdeltSearchProvider
- * remains available (unchanged) as a separate, explicitly-selected
- * provider; it is simply no longer the no-key default. Exported for
- * tests; not part of the public module surface.
+ * before ADR-0015's TavilySearchProvider wiring. The no-key default is
+ * wrapped in a FallbackResearchSourceProvider with GdeltSearchProvider
+ * (also unauthenticated) behind it: live evidence shows any single
+ * keyless source can yield zero usable candidates (feed-shape changes,
+ * anomaly blocks, rate limits), and the fallback keeps acquisition
+ * fail-closed-but-attempting instead of silently empty. Per-candidate
+ * provider stamping preserves originating-provider provenance (date
+ * trust stays per-provider; GDELT crawl dates are never trusted).
+ * Exported for tests; not part of the public module surface.
  *
  * When TAVILY_API_KEY IS configured, TavilySearchProvider is wrapped in
  * FallbackResearchSourceProvider with DuckDuckGoSearchProvider (R0,
@@ -88,10 +121,21 @@ export function selectDefaultResearchSourceProvider() {
   if (process.env.TAVILY_API_KEY) {
     return new FallbackResearchSourceProvider({
       primary: new TavilySearchProvider(),
-      fallback: new DuckDuckGoSearchProvider()
+      fallback: new DuckDuckGoSearchProvider(),
+      stampProviderId: true
     });
   }
-  return new GoogleNewsRssSearchProvider();
+  // Wrapper resolution enabled on this default path: since Google's
+  // RSS feed switched to opaque /rss/articles/ wrapper links, the
+  // unresolving provider yields zero candidates live. Resolution is
+  // bounded (per-result attempt cap + cache + circuit breaker),
+  // pinned, and fail-closed per item. GDELT (keyless, pinned
+  // transport) is the fallback when Google News yields nothing.
+  return new FallbackResearchSourceProvider({
+    primary: new GoogleNewsRssSearchProvider({ resolveWrapperUrls: true }),
+    fallback: new GdeltSearchProvider(),
+    stampProviderId: true
+  });
 }
 
 /**
@@ -200,11 +244,19 @@ export async function runAutonomousEntrypoint(deps = {}) {
       logDecision: (runId, entry) => recorder.logDecision(runId, entry)
     };
 
+    const costTracker = buildProductionCostTracker(storage, { ownsStorage });
+    // A caller-injected router (tests/controlled callers) is honoured as
+    // before, but the seam is visible: warn when it carries no tracker.
+    if (deps.llmRouter && !deps.llmRouter.costTracker) {
+      try { traceEvent('entrypoint.injected_router_without_cost_tracker', {}); } catch { /* diagnostics only */ }
+    }
     const llmRouter =
       deps.llmRouter ??
       new LLMRouter({
         priority: config.llmProviderPriority,
-        allowPaidProviders: config.allowPaidProviders
+        allowPaidProviders: config.allowPaidProviders,
+        costTracker,
+        requireCostTracker: true
       });
 
     const opportunitySource =
@@ -217,6 +269,10 @@ export async function runAutonomousEntrypoint(deps = {}) {
               .filter(Boolean)
           : []
       });
+
+    if (!opportunitySource.feedUrls?.length) {
+      console.log('[entrypoint] no RSS discovery feeds configured (RSS_FEED_URLS unset/empty): discovery will find 0 candidates. Set RSS_FEED_URLS to a comma-separated list of public feed URLs; see .env.example and docs/OPERATING-HANDOVER.md (sections D/F) for a safe simulation configuration. API keys are optional for keyless paths.');
+    }
 
     // M2: deps.discovery.rawFeatures remains an explicit override (used by
     // tests and controlled callers). When not supplied, fall back to the
@@ -373,6 +429,7 @@ export async function runAutonomousEntrypoint(deps = {}) {
         onStageComplete: (stageName) => { try { shutdown.noteStage?.(stageName); } catch { /* diagnostics only */ } }
       } : {}),
       llmRouter,
+      costTracker,
       researchPolicy: deps.researchPolicy ?? config.researchPolicy,
       // RG-02: the production path must actually receive a concrete
       // contradiction detector (§10) -- deps.research.detectContradiction

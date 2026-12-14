@@ -115,6 +115,8 @@ export async function acquireSources({ provider, query, policy, retrieveImpl = r
       snippet: candidate.snippet ?? null,
       publishedAt: candidate.publishedAt ?? null,
       ...(candidate.discoveryQueryType ? { discoveryQueryType: candidate.discoveryQueryType } : {}),
+      ...(candidate.providerId ? { providerId: candidate.providerId } : {}),
+      ...(candidate.sourceWrapperUrl ? { sourceWrapperUrl: candidate.sourceWrapperUrl } : {}),
       status: result.status,
       content: result.content,
       error: result.error,

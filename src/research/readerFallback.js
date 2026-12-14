@@ -1,4 +1,5 @@
-import { extractText } from './retrieval.js';
+import { extractText, readBoundedRetrievalText } from './retrieval.js';
+import { resolveSafeFetch } from '../network/ssrfGuard.js';
 
 /**
  * Optional clean-reader fallback adapter (donor pattern: jina-ai/reader,
@@ -25,12 +26,16 @@ export async function fetchViaReader(url, { baseUrl, fetchImpl = fetch, timeoutM
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(baseUrl.replace(/\/?$/, '/') + url, {
+    const doFetch = resolveSafeFetch(fetchImpl);
+    const res = await doFetch(baseUrl.replace(/\/?$/, '/') + url, {
       signal: controller.signal,
       headers: { Accept: 'text/plain' }
     });
     if (!res.ok) return { ok: false, content: null, error: `reader HTTP ${res.status}` };
-    const text = extractText(await res.text(), null);
+    // GJ-17: bound the read itself (streaming cancel), not just the buffered
+    // result — memory stays capped even for a misbehaving reader endpoint.
+    const rawText = await readBoundedRetrievalText(res, 10 * 1024 * 1024);
+    const text = extractText(rawText, null);
     if (text === null) return { ok: false, content: null, error: 'reader returned no text' };
     return { ok: true, content: text, error: null };
   } catch (err) {

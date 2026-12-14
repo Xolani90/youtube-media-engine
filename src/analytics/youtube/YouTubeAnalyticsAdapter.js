@@ -1,4 +1,5 @@
 import { ANALYTICS_RESULT_STATUS } from '../constants.js';
+import { resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 /**
  * YouTube Analytics API v2 adapter (Phase 3). Every YouTube-analytics
@@ -256,12 +257,20 @@ export class YouTubeAnalyticsAdapter {
     url.searchParams.set('sort', '-views');
     url.searchParams.set('maxResults', String(videoIds.length));
 
+    let doFetch;
+    try {
+      doFetch = this._safeFetch();
+    } catch (err) {
+      return { status: ANALYTICS_RESULT_STATUS.AUTH_FAILURE, provider: this.id, errorClass: err.message };
+    }
+
     let res;
     let attempt = 0;
     for (;;) {
       try {
-        res = await this._fetch(url.toString(), {
-          headers: { Authorization: `Bearer ${accessToken}` }
+        res = await doFetch(url.toString(), {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          redirect: 'manual'
         });
       } catch (err) {
         // Thrown fetch/network error: same treatment as a 5xx below --
@@ -368,13 +377,31 @@ export class YouTubeAnalyticsAdapter {
 
   // --- Internal helpers (all YouTube-Analytics-specific) ---
 
+  /**
+   * R-4: every request this adapter makes carries a credential (the
+   * client_secret/refresh_token in the token POST body, the Bearer access
+   * token on reports). Resolve through the shared safe transport -- the
+   * real global fetch becomes the DNS-pinned transport, any other
+   * implementation must be explicitly branded -- and callers always pass
+   * redirect:'manual', so a 3xx surfaces to the existing !res.ok
+   * classification instead of being followed with the credential.
+   */
+  _safeFetch() {
+    try {
+      return resolveSafeFetch(this._fetch);
+    } catch {
+      throw new Error('unsafe_api_transport');
+    }
+  }
+
   async _getAccessToken() {
     const { clientId, clientSecret, refreshToken } = this._credentialsProvider();
     if (!clientId || !clientSecret || !refreshToken) {
       throw new Error('YouTube credentials are not configured.');
     }
-    const res = await this._fetch('https://oauth2.googleapis.com/token', {
+    const res = await this._safeFetch()('https://oauth2.googleapis.com/token', {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         client_id: clientId,
@@ -419,12 +446,19 @@ export class YouTubeAnalyticsAdapter {
     const url = new URL(ANALYTICS_ENDPOINT);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
+    const fail = (status, errorClass, extra = {}) => ({ ok: false, result: { status, provider: this.id, errorClass, ...extra } });
+    let doFetch;
+    try {
+      doFetch = this._safeFetch();
+    } catch (err) {
+      return fail(ANALYTICS_RESULT_STATUS.AUTH_FAILURE, err.message);
+    }
+
     let res;
     let attempt = 0;
-    const fail = (status, errorClass, extra = {}) => ({ ok: false, result: { status, provider: this.id, errorClass, ...extra } });
     for (;;) {
       try {
-        res = await this._fetch(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` } });
+        res = await doFetch(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` }, redirect: 'manual' });
       } catch (err) {
         if (attempt < MAX_RETRIES) { attempt += 1; await this._sleep(RETRY_DELAY_MS); continue; }
         return fail(ANALYTICS_RESULT_STATUS.TRANSIENT_FAILURE, `network_error_${err.message}`);

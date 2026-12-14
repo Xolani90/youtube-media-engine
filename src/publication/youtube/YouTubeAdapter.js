@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { PublicationProvider } from '../PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS, CREDENTIAL_SCOPE, D6_INELIGIBLE_CANDIDATE } from '../constants.js';
+import { isSafeProviderSessionUrl, resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 // The only privacyStatus values this adapter will ever send (YouTube Data
 // API v3 status.privacyStatus). Anything else fails closed before any
@@ -136,6 +137,14 @@ export class YouTubeAdapter extends PublicationProvider {
     let uploadOffset = 0;
 
     try {
+      // A persisted session URL is provider-state input: refuse unsafe
+      // destinations explicitly here (terminal, never reconciled against,
+      // never fetched) instead of letting reconciliation classify them
+      // AMBIGUOUS forever. Freshly initiated URLs are re-validated in
+      // _uploadResumable/_queryUploadStatus before any fetch.
+      if (sessionUrl && !isSafeProviderSessionUrl(sessionUrl)) {
+        throw new ProviderExplicitError('unsafe_upload_session_url');
+      }
       // Recover a persisted resumable session by querying YouTube for the
       // bytes it has already committed before sending any further bytes.
       if (sessionUrl) {
@@ -288,10 +297,12 @@ export class YouTubeAdapter extends PublicationProvider {
     const body = fs.readFileSync(thumbnailFilePath);
     let res;
     try {
-      res = await this._fetch(
+      const thumbnailFetch = resolveSafeFetch(this._fetch);
+      res = await thumbnailFetch(
         `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}&uploadType=media`,
         {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'image/png',
@@ -369,16 +380,25 @@ export class YouTubeAdapter extends PublicationProvider {
       err.credentialScope = CREDENTIAL_SCOPE.LOCAL_CONFIG;
       throw err;
     }
-    const res = await this._fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        refresh_token: refreshToken,
-        grant_type: 'refresh_token'
-      }).toString()
-    });
+    const res = await (() => {
+      let tokenFetch;
+      try {
+        tokenFetch = resolveSafeFetch(this._fetch);
+      } catch {
+        throw new ProviderExplicitError('unsafe_api_transport');
+      }
+      return tokenFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          grant_type: 'refresh_token'
+        }).toString()
+      });
+    })();
     if (!res.ok) {
       // Scope intentionally unknown: an unsuccessful HTTP response alone does
       // not establish provider authentication failure.
@@ -421,10 +441,17 @@ export class YouTubeAdapter extends PublicationProvider {
   }
 
   async _initiateResumableUpload({ accessToken, metadata, contentLength }) {
+    let initiateFetch;
+    try {
+      initiateFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_api_transport');
+    }
     const res = await this._fetchWithTransientRetry(
       'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
       {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json; charset=UTF-8',
@@ -433,7 +460,8 @@ export class YouTubeAdapter extends PublicationProvider {
         },
         body: JSON.stringify(metadata)
       },
-      'INITIATE_SESSION'
+      'INITIATE_SESSION',
+      initiateFetch
     );
 
     if (res.status >= 500) {
@@ -462,6 +490,15 @@ export class YouTubeAdapter extends PublicationProvider {
   }
 
   async _queryUploadStatus({ accessToken, sessionUrl, fileSize }) {
+    if (!isSafeProviderSessionUrl(sessionUrl)) {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
+    let statusFetch;
+    try {
+      statusFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
     // _fetchWithTransientRetry only ever throws ProviderNetworkError or a raw
     // fetch failure (never ProviderExplicitError), so 404/410 are handled
     // below as response statuses.
@@ -469,13 +506,15 @@ export class YouTubeAdapter extends PublicationProvider {
       sessionUrl,
       {
         method: 'PUT',
+        redirect: 'manual',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Length': '0',
           'Content-Range': `bytes */${fileSize}`
         }
       },
-      'UPLOAD_STATUS'
+      'UPLOAD_STATUS',
+      statusFetch
     );
 
     if (res.status === 200 || res.status === 201) {
@@ -540,6 +579,19 @@ export class YouTubeAdapter extends PublicationProvider {
     startOffset,
     saveProviderState
   }) {
+    if (!isSafeProviderSessionUrl(sessionUrl)) {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
+    // Chunk PUTs go through the shared pinned transport with manual
+    // redirects: a protocol 308 reaches the handler below as a response,
+    // and any other 3xx is an explicit rejection — never a follow that
+    // re-sends chunk bytes elsewhere.
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
     let offset = startOffset;
     // Media PUT attempts made for the chunk starting at the current offset.
     // Bounded by RESUMABLE_MAX_ATTEMPTS; reset only when the server-reported
@@ -588,8 +640,9 @@ export class YouTubeAdapter extends PublicationProvider {
         // Single attempt: a transient 5xx on a media chunk must NOT be
         // blindly resent -- the chunk may already have reached YouTube.
         // It is reconciled against the server-reported offset below.
-        res = await this._fetch(sessionUrl, {
+        res = await doFetch(sessionUrl, {
           method: 'PUT',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'video/mp4',
@@ -719,7 +772,7 @@ export class YouTubeAdapter extends PublicationProvider {
     }
   }
 
-  async _fetchWithTransientRetry(url, options, phase) {
+  async _fetchWithTransientRetry(url, options, phase, fetchImpl = this._fetch) {
     let lastError = null;
 
     for (
@@ -728,7 +781,7 @@ export class YouTubeAdapter extends PublicationProvider {
       attempt += 1
     ) {
       try {
-        const res = await this._fetch(url, options);
+        const res = await fetchImpl(url, options);
 
         if (!RESUMABLE_TRANSIENT_STATUSES.has(res.status)) {
           return res;

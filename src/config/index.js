@@ -50,6 +50,42 @@ function envNonNegativeInt(name, fallback) {
   return n;
 }
 
+// Fail-fast validators (completion programme D-N1/D-N3/D-N4): a malformed
+// budget/mode/top-K must never silently coerce (Number('abc') === NaN made
+// every CostTracker limit check compare false, i.e. fail open for paid calls).
+function envRunMode() {
+  const raw = process.env.RUN_MODE;
+  if (raw === undefined) return 'SIMULATION';
+  const v = raw.trim().toUpperCase();
+  if (v !== 'SIMULATION' && v !== 'LIVE') {
+    throw new Error(`RUN_MODE must be SIMULATION or LIVE when set; got ${JSON.stringify(raw)}. Unset it to use the SIMULATION default.`);
+  }
+  return v;
+}
+
+function envCostLimit(name) {
+  const raw = process.env[name];
+  if (raw === undefined) return 0;
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isFinite(n) || n < 0) {
+    throw new Error(`${name} must be a finite non-negative number when set (0 = no budget allocated); got ${JSON.stringify(raw)}.`);
+  }
+  return n;
+}
+
+function envPositiveInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  // F-01: mirror envNonNegativeInt's finite guard. A digits-only string can
+  // still overflow Number() to Infinity (e.g. 400 digits); without this check
+  // that was silently accepted as discoveryTopK=Infinity.
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new Error(`${name} must be a positive integer when set; got ${JSON.stringify(raw)}. Unset it to use the default of ${fallback}.`);
+  }
+  return n;
+}
+
 function envList(name, fallback) {
   const v = process.env[name];
   if (!v) return fallback;
@@ -185,7 +221,7 @@ export const config = {
 
   // SIMULATION is the safe default. LIVE must be explicitly requested.
   // Persisted per system_run record — never inferred.
-  runMode: (process.env.RUN_MODE || 'SIMULATION').toUpperCase(), // SIMULATION | LIVE
+  runMode: envRunMode(), // SIMULATION | LIVE (validated; invalid values fail config load)
 
   // R0-first: paid providers are opt-in only, never a silent fallback.
   allowPaidProviders: envBool('ALLOW_PAID_PROVIDERS', false),
@@ -262,14 +298,14 @@ export const config = {
   schedulerDriver: process.env.SCHEDULER_DRIVER || 'github-actions',
 
   costLimits: {
-    maxDailySpend: Number(process.env.MAX_DAILY_SPEND ?? 0),
-    maxMonthlySpend: Number(process.env.MAX_MONTHLY_SPEND ?? 0),
-    maxCostPerContent: Number(process.env.MAX_COST_PER_CONTENT ?? 0),
+    maxDailySpend: envCostLimit('MAX_DAILY_SPEND'),
+    maxMonthlySpend: envCostLimit('MAX_MONTHLY_SPEND'),
+    maxCostPerContent: envCostLimit('MAX_COST_PER_CONTENT'),
     // D-B2 (ADR pending closure): lifetime cumulative ceiling for a single
     // content_id, spanning all job_stages. Additive to maxCostPerContent
     // (the existing D-B1 per-call ceiling) — neither replaces the other.
     // Same "0 = no budget allocated" convention as the limits above.
-    maxCumulativeCostPerContent: Number(process.env.MAX_CUMULATIVE_COST_PER_CONTENT ?? 0)
+    maxCumulativeCostPerContent: envCostLimit('MAX_CUMULATIVE_COST_PER_CONTENT')
   },
 
   scoringWeights: loadScoringWeights(),
@@ -280,7 +316,19 @@ export const config = {
   scriptPolicy: loadScriptPolicy(),
 
   // Top-K per run handed to Research (v0.6 §18). Config-driven, initial value 1-3.
-  discoveryTopK: Number(process.env.DISCOVERY_TOP_K ?? 2),
+  discoveryTopK: envPositiveInt('DISCOVERY_TOP_K', 2),
+
+  // Fixed billing timezone for all cost windows (§5.5). Africa/Johannesburg
+  // (UTC+2, no DST) is the deterministic policy; an explicit env value
+  // naming any other zone is rejected at load rather than silently
+  // redefining budget months per-host.
+  billingTimeZone: (() => {
+    const raw = process.env.BILLING_TIME_ZONE;
+    if (raw !== undefined && raw !== 'Africa/Johannesburg') {
+      throw new Error(`BILLING_TIME_ZONE must be Africa/Johannesburg (fixed billing policy); got ${JSON.stringify(raw)}. Unset it to use the default.`);
+    }
+    return 'Africa/Johannesburg';
+  })(),
 
   // ADR-0034: successful fresh Discovery evaluations permitted in a single
   // Discovery run (durable reuse and budget-skips consume none of it).

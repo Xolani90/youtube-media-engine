@@ -30,12 +30,24 @@ export class LLMRouter {
     priority = config.llmProviderPriority,
     allowPaidProviders = config.allowPaidProviders,
     registry = REGISTRY,
-    costTracker = null
+    costTracker = null,
+    requireCostTracker = false
   } = {}) {
+    if (requireCostTracker !== undefined && typeof requireCostTracker !== 'boolean') {
+      throw new TypeError(`LLMRouter: requireCostTracker must be a boolean when supplied, got ${typeof requireCostTracker}.`);
+    }
     this.priority = priority;
     this.allowPaidProviders = allowPaidProviders;
     this.registry = registry;
-    this.costTracker = costTracker;
+    // Enforcement fields are non-writable after construction (the holder
+    // cannot silently disarm requireCostTracker/costTracker), while the
+    // instance stays extensible for diagnostic state attached by callers.
+    Object.defineProperty(this, 'costTracker', { value: costTracker, writable: false, configurable: false, enumerable: true });
+    Object.defineProperty(this, 'requireCostTracker', { value: requireCostTracker === true, writable: false, configurable: false, enumerable: true });
+    // NOTE: instance intentionally not frozen — existing callers/tests
+    // attach diagnostic state to router instances; the fail-closed
+    // guarantee is enforced by entrypoint wiring + requireCostTracker
+    // at complete() time, not by object immutability.
   }
 
   _instantiate(id) {
@@ -109,6 +121,11 @@ export class LLMRouter {
    * failure encountered.
    */
   async complete(request, context = {}) {
+    if (this.requireCostTracker && !this.costTracker) {
+      const err = new Error('LLMRouter: costTracker is required (requireCostTracker) but none was supplied; refusing provider call (fail-closed).');
+      err.code = 'COST_TRACKER_REQUIRED';
+      throw err;
+    }
     const { eligible, attempted } = await this._selectEligibleProviders();
     if (eligible.length === 0) {
       const detail = attempted.map((a) => `${a.id}: ${a.skipped}`).join('; ');
@@ -122,10 +139,22 @@ export class LLMRouter {
     }
 
     const failures = [];
+    let attemptIndex = 0;
     for (const { id, provider } of eligible) {
+      attemptIndex++;
+      let reservationId = null;
       if (this.costTracker) {
+        // Fail closed: a paid provider with no positive estimate would
+        // reserve 0 and bypass every ceiling. Require an explicit
+        // positive estimatedCost for paid calls on the enforced path.
+        if (provider.isPaid && !(typeof request?.estimatedCost === 'number' && request.estimatedCost > 0)) {
+          const err = new Error(`Paid provider ${provider.id} requires a positive estimatedCost on the request; refusing unenforced paid call (fail-closed).`);
+          err.name = 'BudgetExceededError';
+          err.code = 'PAID_ESTIMATE_REQUIRED';
+          throw err;
+        }
         const { runId = null, contentId = null, jobStage = null } = context;
-        this.costTracker.record({
+        reservationId = this.costTracker.record({
           runId,
           contentId,
           jobStage,
@@ -136,7 +165,11 @@ export class LLMRouter {
           outputTokens: null,
           estimatedCost: request?.estimatedCost ?? 0,
           actualCost: null,
-          isPaid: provider.isPaid
+          isPaid: provider.isPaid,
+          // Per-attempt idempotency only when caller supplies a base key:
+          // retrying complete() with the same request+key reuses the
+          // same reservation per provider attempt instead of double-counting.
+          idempotencyKey: typeof request?.idempotencyKey === 'string' ? `${request.idempotencyKey}:${provider.id}:${attemptIndex}` : null
         });
       }
 
@@ -147,8 +180,43 @@ export class LLMRouter {
           () => provider.complete(request),
           (r) => ({ model: r?.model, inTokens: r?.inputTokens, outTokens: r?.outputTokens })
         );
+        // Reconcile ONLY on reliable actual-cost data from the provider
+        // result; never fabricate one from estimates. Without it the
+        // reservation stays RESERVED at the estimate (conservative).
+        // A reconciliation failure after a successful (paid) call must
+        // not discard the result or double-spend via failover: surface
+        // it enumerably (message) on the result instead.
+        if (reservationId && result && typeof this.costTracker?.reconcileCost === 'function'
+            && 'actualCost' in result && result.actualCost !== null && result.actualCost !== undefined) {
+          try {
+            this.costTracker.reconcileCost(reservationId, result.actualCost);
+          } catch (costErr) {
+            // Enumerable + message-only: callers serialising the result
+            // must see that accounting reconciliation failed.
+            result.costAccountingError = costErr.message;
+          }
+        }
         return { result, providerUsed: provider.id, attempted };
       } catch (err) {
+        // Record the failed attempt against its reservation: known cost
+        // if the provider error carries one, else estimate retained.
+        // Accounting failures here must not abort failover to the next
+        // eligible provider; they are attached to the failure detail.
+        let costAccountingError = null;
+        if (reservationId && typeof this.costTracker?.failCost === 'function') {
+          const rawCost = (err && typeof err === 'object' && 'actualCost' in err) ? err.actualCost
+            : (err && typeof err === 'object' && 'cost' in err ? err.cost : null);
+          let knownCost = null;
+          if (rawCost !== null && rawCost !== undefined) {
+            if (typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0) knownCost = rawCost;
+            else costAccountingError = new Error('provider error carried an invalid actual cost; recording FAILED at the estimate');
+          }
+          try {
+            this.costTracker.failCost(reservationId, knownCost);
+          } catch (costErr) {
+            costAccountingError ??= costErr;
+          }
+        }
         const detail = {
           id,
           error: err?.message ?? String(err),
@@ -163,6 +231,7 @@ export class LLMRouter {
         // The provider's ORIGINAL error (e.g. undici's TypeError with its cause chain), kept for diagnosis.
         // Non-enumerable: JSON serialisation and spreading of the detail are exactly as before.
         Object.defineProperty(detail, 'original', { value: err, enumerable: false });
+        if (costAccountingError) detail.costAccountingError = costAccountingError.message;
         failures.push(detail);
       }
     }

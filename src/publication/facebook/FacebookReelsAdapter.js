@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { PublicationProvider } from '../PublicationProvider.js';
 import { PUBLICATION_RESULT_STATUS, CREDENTIAL_SCOPE, D6_INELIGIBLE_CANDIDATE } from '../constants.js';
+import { isSafeProviderSessionUrl, resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 // The only video_state values this adapter will ever send (Graph API
 // video_reels `video_state`). Anything else fails closed before any
@@ -201,8 +202,31 @@ export class FacebookReelsAdapter extends PublicationProvider {
 
   // --- Internal helpers (all Facebook-specific; never referenced outside this file) ---
 
+  /**
+   * Fixed Graph API requests carry the Page access token, either in the
+   * OAuth header (upload session) or in the request body/query (start,
+   * finish, status). They must never follow a redirect: a 307/308 would
+   * re-send the credential to the redirect destination, and a 301/302 would
+   * silently change the request. Manual redirects make every 3xx an explicit
+   * failure, and the shared safe transport applies the pinned DNS contract.
+   */
+  async _graphFetch(url, options = {}) {
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_api_transport');
+    }
+    const res = await doFetch(url, { ...options, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel?.(); } catch { /* discard */ }
+      throw new ProviderExplicitError(`api_redirect_rejected_${res.status}`, { httpStatus: res.status });
+    }
+    return res;
+  }
+
   async _startUploadSession({ pageId, pageAccessToken }) {
-    const res = await this._fetch(
+    const res = await this._graphFetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(pageId)}/video_reels`,
       {
         method: 'POST',
@@ -222,9 +246,21 @@ export class FacebookReelsAdapter extends PublicationProvider {
   }
 
   async _uploadFile({ uploadUrl, pageAccessToken, filePath }) {
+    if (!isSafeProviderSessionUrl(uploadUrl)) {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
+    // Pinned transport + manual redirects (see TikTokAdapter._putFile):
+    // a 3xx surfaces as upload_rejected_<status> below, never followed.
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch {
+      throw new ProviderExplicitError('unsafe_upload_session_url');
+    }
     const body = fs.readFileSync(filePath);
-    const res = await this._fetch(uploadUrl, {
+    const res = await doFetch(uploadUrl, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         Authorization: `OAuth ${pageAccessToken}`,
         'Content-Type': 'application/octet-stream',
@@ -243,7 +279,7 @@ export class FacebookReelsAdapter extends PublicationProvider {
   }
 
   async _finishUpload({ pageId, pageAccessToken, videoId, videoState, request }) {
-    const res = await this._fetch(
+    const res = await this._graphFetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(pageId)}/video_reels`,
       {
         method: 'POST',
@@ -268,7 +304,7 @@ export class FacebookReelsAdapter extends PublicationProvider {
   }
 
   async _fetchStatus({ videoId, pageAccessToken }) {
-    const res = await this._fetch(
+    const res = await this._graphFetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(videoId)}?fields=status&access_token=${encodeURIComponent(pageAccessToken)}`,
       { method: 'GET' }
     );

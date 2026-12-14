@@ -2,6 +2,7 @@ import { LLMProvider } from './LLMProvider.js';
 import { recordLlm429, recordRetrySleep } from '../../diagnostics/runWorkloadDiagnostics.js';
 import { traceAsync, traceEvent } from '../../diagnostics/trace.js';
 import { recordProviderRateLimit } from './providerHealth.js';
+import { resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 // Non-2xx diagnostics and bounded 429 retry, adapted
 // to the Gemini API's error shape (`{ error: { code, message, status,
@@ -375,10 +376,17 @@ export class GeminiProvider extends LLMProvider {
       ...(maxTokens ? { generationConfig: { maxOutputTokens: maxTokens } } : {})
     };
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this._model}:generateContent`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this._model)}:generateContent`;
 
     // Serialized once; every attempt reuses it (identical bytes per attempt).
     const bodyJson = JSON.stringify(body);
+
+    // R-4: the real global fetch becomes the DNS-pinned transport and any
+    // other implementation must be explicitly branded (unbranded transports
+    // fail closed here, before any pacing slot or fetch). Manual redirects
+    // mean a 3xx surfaces to the deterministic-error path below -- the
+    // x-goog-api-key header and JSON body are never re-sent elsewhere.
+    const doFetch = resolveSafeFetch(this._fetch);
 
     let res;
     let timer;
@@ -405,6 +413,7 @@ export class GeminiProvider extends LLMProvider {
         timer = setTimeout(() => controller.abort(geminiTimeoutReason()), GEMINI_REQUEST_TIMEOUT_MS);
         const init = {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey
@@ -420,7 +429,7 @@ export class GeminiProvider extends LLMProvider {
           // 500ms margin of 4500ms over Gemini's nominal 4000ms interval
           // dwarfs it.
           ticket.markStart();
-          return this._fetch(url, init);
+          return doFetch(url, init);
         }, (r) => ({ status: r?.status }));
       } catch (err) {
         // Timeout / abort / network interruption: no response was received.

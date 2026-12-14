@@ -10,6 +10,17 @@
  * This is intentionally minimal for M0 — just enough to run migrations
  * and perform parameterized reads/writes/transactions.
  */
+/**
+ * Brand set ONLY by SqliteStorageDriver instances (non-enumerable).
+ * requireAtomicStorage checks the brand, not merely the presence of a
+ * transactionImmediate method, so a wrapper delegating to a deferred
+ * transaction cannot silently satisfy the atomicity guarantee.
+ */
+export const SQLITE_IMMEDIATE_BRAND = Symbol('ame.sqlite.transactionImmediate');
+// Brand is an unregistered Symbol set as an OWN property only by
+// SqliteStorageDriver; checks also require hasOwnProperty so prototype
+// inheritance/copied references from accidental wrappers do not pass.
+
 export class StorageDriver {
   /** Run pending migrations. */
   async migrate() {
@@ -33,6 +44,17 @@ export class StorageDriver {
 
   /** Run a function inside a transaction. */
   transaction(fn) {
+    throw new Error('not implemented');
+  }
+
+  /**
+   * Run a function inside an IMMEDIATE write transaction (SQLite
+   * BEGIN IMMEDIATE): the write lock is taken up front so
+   * check-then-write sequences serialise across processes. Drivers
+   * used for multi-process budget enforcement MUST override this;
+   * CostTracker with requireAtomicStorage fails closed without it.
+   */
+  transactionImmediate(fn) {
     throw new Error('not implemented');
   }
 

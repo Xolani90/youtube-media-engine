@@ -1,4 +1,5 @@
 import { ResearchSourceProvider } from '../../research/ResearchSourceProvider.js';
+import { resolveSafeFetch } from '../../network/ssrfGuard.js';
 
 /**
  * Concrete 'gdelt' ResearchSourceProvider. Turns a Research `core_question`
@@ -95,9 +96,19 @@ export class GdeltSearchProvider extends ResearchSourceProvider {
     url.searchParams.set('format', 'json');
     url.searchParams.set('maxrecords', String(boundedMaxResults));
 
+    // R-4: the real global fetch becomes the DNS-pinned transport and any
+    // other implementation must be explicitly branded; manual redirects mean
+    // a 3xx is surfaced to the !res.ok failure below, never followed.
+    let doFetch;
+    try {
+      doFetch = resolveSafeFetch(this._fetch);
+    } catch (err) {
+      return { candidates: [], failures: [{ error: `GDELT transport refused: ${err?.message ?? String(err)}` }] };
+    }
+
     let res;
     try {
-      res = await this._fetch(url.toString());
+      res = await doFetch(url.toString(), { redirect: 'manual' });
     } catch (err) {
       // Network-level failure reaching GDELT.
       return { candidates: [], failures: [{ error: `network error contacting GDELT: ${err.message}` }] };

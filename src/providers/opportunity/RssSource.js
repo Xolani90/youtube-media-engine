@@ -2,6 +2,8 @@ import { OpportunitySource } from './OpportunitySource.js';
 import { parseFeed } from '../../discovery/rssParser.js';
 import { RSS_ADMISSION } from '../../discovery/constants.js';
 import { traceAsync, safeUrl } from '../../diagnostics/trace.js';
+import dns from 'node:dns/promises';
+import { pinnedFetch, resolveSafeFetch, validateHostResolution } from '../../network/ssrfGuard.js';
 
 /**
  * RssSource is the first production OpportunitySource implementation
@@ -13,11 +15,117 @@ import { traceAsync, safeUrl } from '../../diagnostics/trace.js';
  * (v0.6 acceptance criteria — source failure isolation).
  */
 export class RssSource extends OpportunitySource {
-  constructor({ feedUrls = [], fetchImpl = fetch, timeoutMs = 10000 } = {}) {
+  constructor({ feedUrls = [], fetchImpl = fetch, timeoutMs = 10000, maxBytes = 8 * 1024 * 1024, maxRedirects = 3, allowPrivateHosts = false, dnsLookup = dns.lookup } = {}) {
     super();
     this.feedUrls = feedUrls;
-    this.fetchImpl = fetchImpl;
+    // A non-default transport must be either a declared test double or an
+    // explicitly created pinned transport; an unrecognised wrapper fails
+    // closed here instead of silently losing DNS pinning at fetch time.
+    this.fetchImpl = fetchImpl === fetch ? fetch : resolveSafeFetch(fetchImpl);
     this.timeoutMs = timeoutMs;
+    this.maxBytes = maxBytes;
+    this.maxRedirects = maxRedirects;
+    // Loopback/private targets are blocked by default; local fixture
+    // servers in tests opt in explicitly ({ allowPrivateHosts: true }).
+    this.allowPrivateHosts = allowPrivateHosts === true;
+    this._isDefaultFetch = fetchImpl === fetch;
+    // Injectable for rebinding tests; production uses node:dns lookup.
+    this._dnsLookup = dnsLookup;
+  }
+
+  /**
+   * Validate a candidate feed/redirect URL (§9.1 SSRF): http/https only,
+   * no credentials in URL, no loopback/private literal hosts (unless
+   * allowPrivateHosts), and — for the real fetch only — no hostname that
+   * currently resolves to a private address. This pre-check is defence
+   * in depth only: the real connection (default-fetch path) goes through
+   * _fetchPinned, whose lookup revalidates and pins the exact address
+   * used, closing the DNS-rebinding TOCTOU window for the socket.
+   * Throws on violation; callers keep per-feed failure isolation.
+   */
+  async _assertUrlAllowed(rawUrl, signal) {
+    let url;
+    try { url = new URL(rawUrl); } catch { throw new Error(`Invalid feed URL: ${rawUrl}`); }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error(`Blocked feed URL scheme ${url.protocol} for ${rawUrl} (http/https only)`);
+    }
+    if (url.username || url.password) throw new Error(`Blocked feed URL with embedded credentials: ${rawUrl}`);
+    // One authoritative guard: literal checks always apply; the DNS
+    // pre-check runs only for the real fetch so injected test transports
+    // never trigger a resolver call. Non-SSRF resolution failures are left
+    // for the fetch itself to surface (no worse than before).
+    try {
+      await validateHostResolution(url.href, {
+        dnsLookup: this._dnsLookup,
+        signal,
+        allowPrivateHosts: this.allowPrivateHosts,
+        skipDns: !this._isDefaultFetch,
+      });
+    } catch (e) {
+      if (e?.code === 'SSRF_BLOCKED' || e?.name === 'AbortError') throw e;
+    }
+    return url;
+  }
+
+  async _readBoundedBody(res, signal) {
+    // Streamed cap where available (real fetch); text()+length fallback
+    // for test doubles without a body stream.
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > this.maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Feed response exceeds ${this.maxBytes} byte limit`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    }
+    const textBody = await traceAsync('discovery.rss.http.body', {}, () => res.text());
+    if (Buffer.byteLength(textBody, 'utf8') > this.maxBytes) {
+      throw new Error(`Feed response exceeds ${this.maxBytes} byte limit`);
+    }
+    if (signal?.aborted) throw new Error('Feed fetch aborted (timeout)');
+    return textBody;
+  }
+
+  /**
+   * Real-network fetch with connection pinning. Delegates to the one shared
+   * `pinnedFetch` transport (§3.3 critical): its custom lookup resolves the
+   * hostname, refuses the connection if ANY resolved address is private
+   * (unless allowPrivateHosts), and hands net.connect exactly a validated
+   * address — so the address checked is the address dialled, even under
+   * rebinding. TLS verifies against the original hostname for DNS names and
+   * against the literal for IP addresses; `pinnedFetch` never disables
+   * certificate verification and only sets SNI when the target is a name.
+   * Responses are streamed through the same byte cap; we never request
+   * compressed encodings and never decompress, so compressed-expansion
+   * cannot bypass the cap on this path.
+   */
+  async _fetchPinned(url, signal) {
+    const res = await pinnedFetch(url.href, {
+      signal,
+      dnsLookup: this._dnsLookup,
+      allowPrivateHosts: this.allowPrivateHosts,
+      headers: { Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*' },
+    });
+    const status = res.status;
+    const location = res.headers.get('location');
+    if ([301, 302, 303, 307, 308].includes(status) && location) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return { status, location, text: null };
+    }
+    const text = await this._readBoundedBody(res, signal);
+    return { status, location, text };
   }
 
   get id() {
@@ -60,11 +168,42 @@ export class RssSource extends OpportunitySource {
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
         let text;
         try {
-          const res = await traceAsync('discovery.rss.http.request', { feed: safeUrl(feedUrl) }, () => this.fetchImpl(feedUrl, { signal: controller.signal }), (r) => ({ status: r?.status }));
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status} fetching ${feedUrl}`);
+          // SSRF-hardened fetch: validate initial URL and every redirect
+          // hop, cap redirects, cap streamed response size (§9.1).
+          let current = feedUrl;
+          for (let hop = 0; ; hop++) {
+            const url = await this._assertUrlAllowed(current, controller.signal);
+            let status;
+            let location;
+            if (this._isDefaultFetch) {
+              const pinned = await traceAsync('discovery.rss.http.request', { feed: safeUrl(url.href) }, () => this._fetchPinned(url, controller.signal), (r) => ({ status: r?.status }));
+              status = pinned.status;
+              location = pinned.location;
+              if ([301, 302, 303, 307, 308].includes(status) && location) {
+                if (hop >= this.maxRedirects) throw new Error(`Too many redirects fetching ${feedUrl}`);
+                current = new URL(location, url.href).href;
+                continue;
+              }
+              if (!(status >= 200 && status < 300)) {
+                throw new Error(`HTTP ${status} fetching ${feedUrl}`);
+              }
+              text = pinned.text;
+              break;
+            }
+            const res = await traceAsync('discovery.rss.http.request', { feed: safeUrl(url.href) }, () => this.fetchImpl(url.href, { signal: controller.signal, redirect: 'manual' }), (r) => ({ status: r?.status }));
+            status = res?.status;
+            location = typeof res?.headers?.get === 'function' ? res.headers.get('location') : null;
+            if ([301, 302, 303, 307, 308].includes(status) && location) {
+              if (hop >= this.maxRedirects) throw new Error(`Too many redirects fetching ${feedUrl}`);
+              current = new URL(location, url.href).href;
+              continue;
+            }
+            if (!res.ok) {
+              throw new Error(`HTTP ${status} fetching ${feedUrl}`);
+            }
+            text = await this._readBoundedBody(res, controller.signal);
+            break;
           }
-          text = await traceAsync('discovery.rss.http.body', { feed: safeUrl(feedUrl) }, () => res.text());
         } finally {
           clearTimeout(timer);
         }
