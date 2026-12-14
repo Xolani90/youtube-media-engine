@@ -1,0 +1,12 @@
+{
+  "_comment": "INERT TEMPLATE - NOT AN ATTESTATION. Copy to config/p1_source_classification.json only after replacing every REPLACE_ value with a genuine owner attestation that each listed host is authoritative for its type. Exact hostnames only: no wildcards, ports or paths (loader-enforced). See AME_P1_OPERATOR_CONFIGURATION_GUIDE.md.",
+  "configId": "REPLACE_WITH_CONFIG_ID_AND_VERSION",
+  "attestor": "REPLACE_WITH_NAMED_ATTESTOR",
+  "rules": [
+    {
+      "ruleId": "REPLACE_WITH_RULE_ID",
+      "sourceType": "GOV_REPORT",
+      "hosts": ["REPLACE.example"]
+    }
+  ]
+}

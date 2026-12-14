@@ -1,0 +1,13 @@
+{
+  "_comment": "INERT TEMPLATE - NOT AN ATTESTATION. Copy to config/p1_credibility.json only after replacing every REPLACE_ value with a genuine owner-supplied rubric id, the real named attestor, and honestly assessed scores with evidence references. Placeholder values validate structurally but attest nothing. See AME_P1_OPERATOR_CONFIGURATION_GUIDE.md.",
+  "rubricId": "REPLACE_WITH_RUBRIC_ID_AND_VERSION",
+  "attestor": "REPLACE_WITH_NAMED_ATTESTOR",
+  "rules": [
+    {
+      "host": "REPLACE.example",
+      "credibilityScore": 5,
+      "evidenceReference": "REPLACE_WITH_EVIDENCE_REFERENCE",
+      "rubricAnchor": "REPLACE_WITH_RUBRIC_ANCHOR_FOR_THIS_SCORE"
+    }
+  ]
+}

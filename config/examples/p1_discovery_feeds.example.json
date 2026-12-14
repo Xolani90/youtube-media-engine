@@ -1,0 +1,12 @@
+{
+  "_comment": "INERT TEMPLATE - NOT AN ALLOWLIST APPROVAL. Copy to config/p1_discovery_feeds.json only after the owner has confirmed, per feed, that acquisition is permitted (terms/copyright/authentication/publication restrictions) and supplied the real feed URL and hosts. hosts is mandatory and loader-enforced; at most 20 feeds per run. See AME_P1_OPERATOR_CONFIGURATION_GUIDE.md.",
+  "feeds": [
+    {
+      "id": "REPLACE_WITH_FEED_ID",
+      "feedUrl": "https://REPLACE.example/feed.xml",
+      "hosts": ["REPLACE.example"],
+      "publisher": "REPLACE_WITH_PUBLISHER_NAME",
+      "sourceTypeDeclared": "RSS_FEED"
+    }
+  ]
+}

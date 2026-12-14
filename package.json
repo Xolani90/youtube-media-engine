@@ -22,5 +22,9 @@
   },
   "optionalDependencies": {
     "kokoro-js": "^1.2.1"
+  },
+  "overrides": {
+    "tar": "^8.1.4",
+    "sharp": "^0.35.6"
   }
 }
