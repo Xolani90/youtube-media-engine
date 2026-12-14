@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { boundPixabayQuery } from '../src/providers/asset/PixabayAssetSourceProvider.js';
+import { fetchImageBounded, pixabaySearch } from './eval-scene-relevance-fetch-lib.js';
 
 const EVAL_DIR = path.resolve(process.env.EVAL_DIR || path.join('eval', 'scene-relevance'));
 const SEARCH_PER_PAGE = 20;
@@ -64,7 +65,7 @@ async function main() {
 
     let res;
     try {
-      res = await fetch(url);
+      res = await pixabaySearch(url);
     } catch (err) {
       console.error(`${scene.id}: network failure: ${redact(err?.message)}. Stopping; re-run to resume.`);
       process.exitCode = 1;
@@ -99,9 +100,7 @@ async function main() {
       await sleep(DELAY_MS);
       let buf;
       try {
-        const r = await fetch(imgUrl);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        buf = Buffer.from(await r.arrayBuffer());
+        buf = await fetchImageBounded(imgUrl);
       } catch (err) {
         console.error(`${candidateId}: download failed: ${redact(err?.message)}. Stopping; re-run to resume.`);
         process.exitCode = 1;

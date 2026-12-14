@@ -29,6 +29,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../src/storage/SqliteStorageDriver.js';
 import { LLMRouter } from '../src/providers/llm/router.js';
+import { CostTracker } from '../src/state/CostTracker.js';
+import { config } from '../src/config/index.js';
 import { createBrief } from '../src/brief/pipeline.js';
 import briefPolicy from '../config/brief_policy.json' with { type: 'json' };
 
@@ -95,7 +97,9 @@ async function main() {
     // Explicitly limited to gemini-free only -- no reliance on the
     // unrelated default provider ordering in config.llmProviderPriority,
     // and no silent fallback to any other provider id.
-    const llmRouter = new LLMRouter({ priority: ['gemini-free'] });
+    await storage.migrate();
+    const costTracker = new CostTracker(storage, config.costLimits, { requireAtomicStorage: true });
+    const llmRouter = new LLMRouter({ priority: ['gemini-free'], costTracker, requireCostTracker: true });
 
     console.log('Requesting a real Brief generation via provider: gemini-free ...');
     const result = await createBrief({ storage, researchProjectId, llmRouter, policy: briefPolicy });

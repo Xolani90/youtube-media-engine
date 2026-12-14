@@ -17,8 +17,13 @@
 // Usage:
 //   GEMINI_FREE_API_KEY=... node scripts/diagnose-real-research-claims.js
 
+import os from 'node:os';
+import path from 'node:path';
 import { extractClaims } from '../src/research/claims.js';
 import { LLMRouter } from '../src/providers/llm/router.js';
+import { SqliteStorageDriver } from '../src/storage/SqliteStorageDriver.js';
+import { CostTracker } from '../src/state/CostTracker.js';
+import { config } from '../src/config/index.js';
 
 async function main() {
   const apiKey = process.env.GEMINI_FREE_API_KEY;
@@ -37,8 +42,12 @@ async function main() {
   const coreQuestion = 'Did the product launch cause a measurable sales increase?';
 
   // Explicitly limited to gemini-free only -- no fallback to any other
-  // provider id.
-  const llmRouter = new LLMRouter({ priority: ['gemini-free'] });
+  // provider id. Cost enforcement uses a throwaway temp DB (this script
+  // still writes nothing to any production database).
+  const enforcementStorage = new SqliteStorageDriver({ dbPath: path.join(os.tmpdir(), `ame-diagnose-cost-${Date.now()}.db`) });
+  await enforcementStorage.migrate();
+  const costTracker = new CostTracker(enforcementStorage, config.costLimits, { requireAtomicStorage: true });
+  const llmRouter = new LLMRouter({ priority: ['gemini-free'], costTracker, requireCostTracker: true });
 
   console.log('Calling extractClaims() once via provider: gemini-free ...');
   const extraction = await extractClaims({ sourceText, coreQuestion }, llmRouter);

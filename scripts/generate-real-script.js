@@ -37,6 +37,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../src/storage/SqliteStorageDriver.js';
 import { LLMRouter } from '../src/providers/llm/router.js';
+import { CostTracker } from '../src/state/CostTracker.js';
+import { config } from '../src/config/index.js';
 import { createBrief } from '../src/brief/pipeline.js';
 import { createScript } from '../src/script/pipeline.js';
 import briefPolicy from '../config/brief_policy.json' with { type: 'json' };
@@ -94,6 +96,9 @@ function wellFormedBriefFields(keyClaims) {
   };
 }
 
+// Fixture-only stub (isPaid:false, local, no network): intentionally
+// trackerless — it seeds a brief locally and never makes a real call.
+// The real-provider call below goes through the tracked router.
 function stubRouterReturning(text) {
   const registry = {
     'brief-seed-stub': () => ({
@@ -143,7 +148,9 @@ async function main() {
     // -- no reliance on the unrelated default provider ordering in
     // config.llmProviderPriority, and no silent fallback to any other
     // provider id (Gemini, OpenRouter, local-stub, etc.).
-    const llmRouter = new LLMRouter({ priority: ['gemini-free'] });
+    await storage.migrate();
+    const costTracker = new CostTracker(storage, config.costLimits, { requireAtomicStorage: true });
+    const llmRouter = new LLMRouter({ priority: ['gemini-free'], costTracker, requireCostTracker: true });
 
     console.log('Requesting a real Script generation via provider: gemini-free ...');
     const result = await createScript({ storage, contentBriefId, llmRouter, policy: scriptPolicy });

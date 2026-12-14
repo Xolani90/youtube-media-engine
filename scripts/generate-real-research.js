@@ -43,8 +43,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../src/storage/SqliteStorageDriver.js';
 import { LLMRouter } from '../src/providers/llm/router.js';
+import { CostTracker } from '../src/state/CostTracker.js';
+import { config } from '../src/config/index.js';
 import { ResearchSourceProvider } from '../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../src/research/pipeline.js';
+import { markTestTransport } from '../src/network/ssrfGuard.js';
 import researchPolicy from '../config/research_policy.json' with { type: 'json' };
 
 function freshStorage() {
@@ -98,11 +101,11 @@ class SingleSourceProvider extends ResearchSourceProvider {
 // Identical shape to fakeFetch() in the existing Research e2e test --
 // deterministic RETRIEVAL stub (not the LLM boundary under test).
 function fakeFetch(bodyByUrl) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200,
     headers: { get: () => 'text/html' },
     text: async () => bodyByUrl[url] || '<html><body>No content</body></html>'
-  });
+  }));
 }
 
 async function main() {
@@ -133,7 +136,9 @@ async function main() {
     // extraction call -- no reliance on the unrelated default provider
     // ordering in config.llmProviderPriority, and no silent fallback to
     // any other provider id (Gemini, OpenRouter, local-stub, etc.).
-    const llmRouter = new LLMRouter({ priority: ['gemini-free'] });
+    await storage.migrate();
+    const costTracker = new CostTracker(storage, config.costLimits, { requireAtomicStorage: true });
+    const llmRouter = new LLMRouter({ priority: ['gemini-free'], costTracker, requireCostTracker: true });
 
     console.log('Requesting real Research claim extraction via provider: gemini-free ...');
     const result = await runResearchProject({

@@ -16,7 +16,10 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Sequential chunked suite measured ~100 min wall locally (see
+    # scripts/ci-full-suite.mjs); 300 min leaves headroom for slower runners
+    # while staying under GitHub's 360-minute job cap.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v6
 
@@ -39,5 +42,5 @@ jobs:
           command -v ffmpeg ffprobe espeak-ng
           ffmpeg -hide_banner -filters | grep -i drawtext
 
-      - name: Run tests
-        run: npm test
+      - name: Run tests (chunked sequential; see scripts/ci-full-suite.mjs)
+        run: node scripts/ci-full-suite.mjs

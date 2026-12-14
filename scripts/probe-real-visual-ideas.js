@@ -25,10 +25,16 @@
 // (abstract / policy-heavy topics, where stock-keyword search is hardest).
 // Default SAMPLES is the number of off-example fixtures.
 
+import os from 'node:os';
+import path from 'node:path';
 import { LLMRouter } from '../src/providers/llm/router.js';
+import { SqliteStorageDriver } from '../src/storage/SqliteStorageDriver.js';
+import { CostTracker } from '../src/state/CostTracker.js';
+import { config } from '../src/config/index.js';
 import { generateBriefFields } from '../src/brief/generate.js';
 import { deriveVisualQuery } from '../src/asset-provisioning/visualQuery.js';
 import { boundPixabayQuery, PIXABAY_MAX_QUERY_LENGTH } from '../src/providers/asset/PixabayAssetSourceProvider.js';
+import { pixabayHits } from './probe-real-visual-ideas-lib.js';
 
 // Below this many total hits a query is flagged as thin stock coverage.
 const LOW_HIT_THRESHOLD = 100;
@@ -135,19 +141,6 @@ const FIXTURES = [
   }
 ];
 
-async function pixabayHits(query) {
-  const key = process.env.PIXABAY_API_KEY;
-  if (!key) return { status: 'skipped (PIXABAY_API_KEY not set)' };
-  const url = new URL('https://pixabay.com/api/');
-  url.searchParams.set('key', key);
-  url.searchParams.set('q', query);
-  url.searchParams.set('per_page', '3');
-  const res = await fetch(url);
-  if (!res.ok) return { status: `HTTP ${res.status}` };
-  const body = await res.json();
-  return { status: 'HTTP 200', total: body.total };
-}
-
 async function main() {
   if (!process.env.GEMINI_FREE_API_KEY) {
     console.error('FAILED: GEMINI_FREE_API_KEY is not set. No fallback provider is used.');
@@ -158,7 +151,12 @@ async function main() {
   const pool = includeExamples ? FIXTURES : FIXTURES.filter((f) => !f.inPromptExamples);
   const samples = Math.min(Number(process.env.SAMPLES || pool.length), pool.length);
   console.log(`Fixture set: ${includeExamples ? 'ALL (includes prompt-example topics)' : 'off-example only'}; running ${samples} of ${pool.length}.`);
-  const llmRouter = new LLMRouter({ priority: ['gemini-free'] });
+  // Cost enforcement on a throwaway temp DB (script still writes
+  // nothing to any production database).
+  const enforcementStorage = new SqliteStorageDriver({ dbPath: path.join(os.tmpdir(), `ame-probe-cost-${Date.now()}.db`) });
+  await enforcementStorage.migrate();
+  const costTracker = new CostTracker(enforcementStorage, config.costLimits, { requireAtomicStorage: true });
+  const llmRouter = new LLMRouter({ priority: ['gemini-free'], costTracker, requireCostTracker: true });
   let over = 0;
   let parsedCount = 0;
   let zeroHit = 0;
