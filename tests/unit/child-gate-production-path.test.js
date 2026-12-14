@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runAssetProvisioning } from '../../src/asset-provisioning/pipeline.js';
 import { PixabayAssetSourceProvider } from '../../src/providers/asset/PixabayAssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const now = () => new Date().toISOString();
 const PRO_SCRIPT = [
@@ -28,7 +29,7 @@ const CHILD_IDEAS = 'children reading, kids classroom, picture books';
 
 const ELIGIBLE = 'ai, training, workshop, laptop, office, business, team, professional';
 const CHILD_TAGS = `${ELIGIBLE}, baby`;
-const hit = (id, tags) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn.test/${id}.jpg`, webformatURL: `https://cdn.test/${id}.jpg` });
+const hit = (id, tags) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn.pixabay.com/${id}.jpg`, webformatURL: `https://cdn.pixabay.com/${id}.jpg` });
 
 /** Fixture Pixabay: hitsFor(searchIndex, query) -> hits. Records every search query and every download URL. */
 function fixtureFetch(hitsFor) {
@@ -44,7 +45,7 @@ function fixtureFetch(hitsFor) {
     downloads.push(u);
     return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(`bytes-${u}`) };
   };
-  return { impl, searches, downloads };
+  return { impl: markTestTransport(impl), searches, downloads };
 }
 
 async function runScenario({ script, ideas, hitsFor, gate }) {

@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { main } from '../../scripts/annotate-blocked-sources.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const FD_DIR = '/proc/self/fd';
 const procfs = fs.existsSync(FD_DIR);
@@ -44,7 +45,7 @@ for (const mode of [['--write'], ['--dry-run']]) {
   test(`annotate CLI ${mode[0]} on a non-SQLite file: DATABASE_ERROR, no fetch, no handle left behind`, async () => {
     const { dir, file } = notSqlite('cli-fail');
     let fetched = 0; const lines = [];
-    const code = await main({ argv: ['--db', file, ...mode], env: {}, out: (l) => lines.push(l), fetchImpl: async () => { fetched += 1; throw new Error('must not fetch'); } });
+    const code = await main({ argv: ['--db', file, ...mode], env: {}, out: (l) => lines.push(l), fetchImpl: markTestTransport(async () => { fetched += 1; throw new Error('must not fetch'); }) });
     assert.equal(code, 1);
     assert.match(lines.join('\n'), /DATABASE_ERROR/);
     assert.equal(fetched, 0);

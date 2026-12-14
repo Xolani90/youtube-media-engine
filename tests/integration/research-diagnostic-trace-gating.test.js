@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // The research decision-log traces (CLAIM_TRACE, EVIDENCE_TRACE,
 // RESEARCH_TRACE_SUMMARY) are inert unless DIAGNOSTIC_TRACE === 'true', and
@@ -64,10 +65,10 @@ async function run(flagValue) {
       storage, opportunityId, sourceProvider: new Provider(),
       llmRouter: new LLMRouter({ priority: ['tracegate-stub'], allowPaidProviders: false, registry }),
       policy: researchPolicy,
-      fetchImpl: async (url) => ({
+      fetchImpl: markTestTransport(async (url) => ({
         ok: true, status: 200, headers: { get: () => 'text/html' },
         text: async () => `<html><body>${marker(url)} independent report covering the product topic in some detail. ${CLAIMS[url].map((c) => c.claim).join(' ')}</body></html>`
-      }),
+      })),
       detectContradiction: null
     });
     const traceCounts = Object.fromEntries(TRACE_DECISIONS.map((d) => [

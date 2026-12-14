@@ -18,6 +18,12 @@ const shutdown = createRunShutdownSupervisor({ journalDir: config.runDiagnostics
 shutdown.install();
 
 const never = new Promise(() => {});
+// Keep the event loop alive while Discovery waits: a bare pending
+// promise holds no libuv handle, so Node would drain the loop and exit
+// (unsettled top-level await, exit 13) before any signal could arrive —
+// first reproduced on POSIX/WSL 2026-12-08 (sigprobe). The supervisor's
+// handler exits the process directly, so this interval never delays it.
+const keepAlive = setInterval(() => {}, 1000);
 
 const source = {
   id: 'shutdown-child-feed',
@@ -42,6 +48,7 @@ try {
   console.log('CHILD_ERROR ' + String(err?.message ?? err));
   process.exitCode = 1;
 } finally {
+  clearInterval(keepAlive);
   shutdown.dispose();
   storage.close();
 }

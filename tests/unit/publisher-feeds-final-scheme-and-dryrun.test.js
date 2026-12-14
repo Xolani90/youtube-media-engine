@@ -8,6 +8,7 @@ import { main } from '../../scripts/annotate-blocked-sources.js';
 import { planAnnotations } from '../../src/publisherFeeds/annotate.js';
 import { normalizePublisherUrl, isAuthorizedHost } from '../../src/publisherFeeds/urlMatch.js';
 import { freshMigratedStorage, removeDb, seedProject, seedSource, feedXml, provenance } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const FEED = { id: 'openai-news', feedUrl: 'https://openai.com/news/rss.xml', hosts: ['openai.com'] };
 const plan = (sourceUrl, itemLink) => planAnnotations({
@@ -47,7 +48,7 @@ test('dry-run refuses a database that changes while it is being copied (writer d
     const before = fs.readdirSync(dir).sort();
     const code = await main({
       argv: ['--db', dbPath, '--dry-run'], env: {}, out: (l) => lines.push(l),
-      fetchImpl: async () => { fetched += 1; return new Response(feedXml([{ link: 'https://openai.com/index/a' }]), { status: 200 }); },
+      fetchImpl: markTestTransport(async () => { fetched += 1; return new Response(feedXml([{ link: 'https://openai.com/index/a' }]), { status: 200 }); }),
       copyHook: (p) => fs.appendFileSync(p, Buffer.alloc(4096)) // simulate a concurrent writer during the copy
     });
     assert.equal(code, 1);
@@ -68,7 +69,7 @@ test('dry-run on a quiescent database passes the detector (control)', async () =
   storage.close(); fs.copyFileSync(made, dbPath); removeDb(made);
   const lines = [];
   try {
-    const code = await main({ argv: ['--db', dbPath, '--dry-run'], env: {}, out: (l) => lines.push(l), fetchImpl: async () => new Response(feedXml([{ link: 'https://openai.com/index/a' }]), { status: 200 }) });
+    const code = await main({ argv: ['--db', dbPath, '--dry-run'], env: {}, out: (l) => lines.push(l), fetchImpl: markTestTransport(async () => new Response(feedXml([{ link: 'https://openai.com/index/a' }]), { status: 200 })) });
     assert.equal(code, 0, lines.join('\n'));
     assert.match(lines.join('\n'), /planned_rows=1/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

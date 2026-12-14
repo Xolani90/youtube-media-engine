@@ -11,6 +11,7 @@ import { runAssetProvisioning } from '../../src/asset-provisioning/pipeline.js';
 import { runRightsVerification } from '../../src/rights-verification/pipeline.js';
 import { runMediaProduction } from '../../src/media/pipeline.js';
 import pixabayPolicy from '../../src/rights-verification/policy/pixabay.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Boundary under test: REAL PexelsAssetSourceProvider (acquisition, download,
 // checksum, provenance shape) -> REAL runAssetProvisioning (persistence and
@@ -79,7 +80,7 @@ function pexelsFetch({ searchStatus = 200, searchBody } = {}) {
     }
     return { ok: true, status: 200, arrayBuffer: async () => PNG_BYTES.buffer.slice(PNG_BYTES.byteOffset, PNG_BYTES.byteOffset + PNG_BYTES.length) };
   };
-  return { impl, calls };
+  return { impl: markTestTransport(impl), calls };
 }
 
 async function provisionPexels(ctx, fetchOpts) {
@@ -275,7 +276,7 @@ test('I: a Pixabay asset provisioned alongside the Pexels adapter still verifies
       }
       return { ok: true, status: 200, arrayBuffer: async () => PNG_BYTES.buffer.slice(PNG_BYTES.byteOffset, PNG_BYTES.byteOffset + PNG_BYTES.length) };
     };
-    const provider = new PixabayAssetSourceProvider({ fetchImpl: impl, apiKeyProvider: () => 'pixabay-test-key', downloadDir: path.join(ctx.dir, 'assets') });
+    const provider = new PixabayAssetSourceProvider({ fetchImpl: markTestTransport(impl), apiKeyProvider: () => 'pixabay-test-key', downloadDir: path.join(ctx.dir, 'assets') });
     const prov = await runAssetProvisioning({ storage: ctx.storage, contentBriefId: briefId, provider });
     assert.equal(prov.outcome, 'PROVISIONED');
     const r = runRightsVerification({ storage: ctx.storage, contentBriefId: briefId });

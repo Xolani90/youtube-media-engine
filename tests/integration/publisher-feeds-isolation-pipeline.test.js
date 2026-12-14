@@ -15,6 +15,7 @@ import { findAuthorizedFeed, loadPublisherFeedConfig } from '../../src/publisher
 import { parseFeed } from '../../src/discovery/rssParser.js';
 import { main as annotateMain } from '../../scripts/annotate-blocked-sources.js';
 import { freshMigratedStorage, removeDb, seedSource, feedXml, okFetch, snapshotResearchTables } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const feed = findAuthorizedFeed(loadPublisherFeedConfig(), { feedId: 'openai-news' });
@@ -29,9 +30,9 @@ class UrlListProvider extends ResearchSourceProvider {
   async discoverCandidates() { return { candidates: this.urls.map((url, i) => ({ url, title: `t${i}`, snippet: 's' })) }; }
 }
 // openai.com answers 403 (blocked); the other publisher answers normally.
-const blockingFetch = async (url) => (String(url).includes('openai.com')
+const blockingFetch = markTestTransport(async (url) => (String(url).includes('openai.com')
   ? { ok: false, status: 403, headers: { get: () => 'text/html' }, text: async () => 'Forbidden' }
-  : { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>Acme reported $1B in Q3 revenue.</body></html>' });
+  : { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>Acme reported $1B in Q3 revenue.</body></html>' }));
 const router = (claims) => new LLMRouter({
   priority: ['stub'], allowPaidProviders: false,
   registry: { stub: () => ({ id: 'stub', isPaid: false, async healthCheck() { return true; },
@@ -157,7 +158,7 @@ test('script fails closed: feed 403/outage writes nothing and exits 2; research 
     seedSource(storage, { projectId: (storage.run(`INSERT INTO opportunities (id, title, source, discovered_at, status) VALUES ('o','T','rss','2026-10-22T00:00:00.000Z','NEW')`), storage.run(`INSERT INTO research_projects (id, opportunity_id, status, created_at) VALUES ('p','o','RESEARCHING','2026-10-22T00:00:00.000Z')`), 'p'), url: BLOCKED, error: 'HTTP 403' });
     const before = snapshotResearchTables(storage);
     storage.close();
-    for (const fetchImpl of [okFetch('', 403), okFetch('', 429), okFetch('', 500), async () => { throw new Error('fetch failed'); }, okFetch('<html>challenge</html>')]) {
+    for (const fetchImpl of [okFetch('', 403), okFetch('', 429), okFetch('', 500), markTestTransport(async () => { throw new Error('fetch failed'); }), okFetch('<html>challenge</html>')]) {
       const lines = [];
       const code = await annotateMain({ argv: ['--db', dbPath, '--write'], out: (l) => lines.push(l), fetchImpl });
       assert.equal(code, 2);

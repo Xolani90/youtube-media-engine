@@ -9,6 +9,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { validateLinkBasis } from '../../src/compliance/provenanceBasis.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // ADR-0032 A1 wiring: the REAL research pipeline stamps basis, decision id and
 // content hash on the links it writes, and the shared validator accepts them.
@@ -37,7 +38,7 @@ const router = {
   }
 };
 const pages = { [URL_A]: TEXT_A, [URL_B]: TEXT_B };
-const fetchImpl = async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => `<html><body>${pages[url] ?? ''}</body></html>` });
+const fetchImpl = markTestTransport(async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => `<html><body>${pages[url] ?? ''}</body></html>` }));
 
 test('the real research pipeline writes basis-stamped links that the shared validator accepts', async () => {
   const dbPath = path.join(os.tmpdir(), `link-basis-${Date.now()}-${Math.random()}.db`);

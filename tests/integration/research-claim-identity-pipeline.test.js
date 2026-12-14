@@ -11,6 +11,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { independenceKey } from '../../src/research/evidenceGrading.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Real-path regression tests for structured claim-identity corroboration.
 // Local + deterministic: temp SQLite DB, stub source provider, stub LLM
@@ -49,10 +50,10 @@ const marker = (url) => `MARK_${new URL(url).hostname.replace(/\W/g, '_')}`;
 // verbatim in its source and therefore normalization-trusted (UNCHANGED). Without it the page
 // never contains the claim, so the claim is UNVERIFIED_ORIGIN and cannot use the identity index.
 function fakeFetch(claimsByUrl = null) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200, headers: { get: () => 'text/html' },
     text: async () => `<html><body>${marker(url)} independent report covering the product topic in some detail. ${(claimsByUrl?.[url] ?? []).map((c) => c.claim).join(' ')}</body></html>`
-  });
+  }));
 }
 // claimsByUrl: { [url]: claims[] } — the stub answers according to the source in the prompt.
 function routerFor(claimsByUrl) {
@@ -375,7 +376,7 @@ test('C-int-4. contradictory propositions with lexical variance stay separate an
 // response is Gemini-shaped (candidates/parts, text split over several parts,
 // one answer wrapped in a JSON code fence).
 function geminiRouterFor(textByUrl) {
-  const fetchImpl = async (_url, opts) => {
+  const fetchImpl = markTestTransport(async (_url, opts) => {
     const prompt = JSON.parse(opts.body).contents[0].parts[0].text;
     const url = Object.keys(textByUrl).find((u) => prompt.includes(marker(u)));
     const text = url ? textByUrl[url] : '[]';
@@ -387,7 +388,7 @@ function geminiRouterFor(textByUrl) {
         modelVersion: 'gemini-test', usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 }
       })
     };
-  };
+  });
   const registry = { 'gemini-free': () => new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'k', sleepImpl: async () => {}, nowImpl: () => 0 }) };
   return new LLMRouter({ priority: ['gemini-free'], allowPaidProviders: false, registry });
 }

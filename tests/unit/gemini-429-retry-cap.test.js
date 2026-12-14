@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
 import { createVirtualClock } from '../helpers/virtualClock.js';
 import { resetProviderHealth } from '../../src/providers/llm/providerHealth.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 beforeEach(() => resetProviderHealth());
 
@@ -27,7 +28,7 @@ const quota429 = (retryDelay) => jsonResponse(429, {
 function make(responses) {
   const sleeps = [];
   let calls = 0;
-  const fetchImpl = async () => responses[Math.min(calls++, responses.length - 1)];
+  const fetchImpl = markTestTransport(async () => responses[Math.min(calls++, responses.length - 1)]);
   const clock = createVirtualClock();
   const provider = new GeminiProvider({
     fetchImpl, apiKeyProvider: () => 'k', sleepImpl: async (ms) => { sleeps.push(ms); },

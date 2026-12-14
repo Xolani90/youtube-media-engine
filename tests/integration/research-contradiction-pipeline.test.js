@@ -10,6 +10,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { CONTRADICTION_RESULT } from '../../src/research/constants.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `research-contradiction-pipeline-${Date.now()}-${Math.random()}.db`);
@@ -52,11 +53,11 @@ class TwoSourceProvider extends ResearchSourceProvider {
 }
 
 function fakeFetch(bodyByUrl) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200,
     headers: { get: () => 'text/html' },
     text: async () => bodyByUrl[url] || '<html><body>The company reported its quarterly results today.</body></html>'
-  });
+  }));
 }
 
 // Returns a different claim payload per successive call, so two distinct

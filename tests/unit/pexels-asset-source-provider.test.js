@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { PexelsAssetSourceProvider, boundPexelsQuery, PEXELS_MAX_QUERY_LENGTH } from '../../src/providers/asset/PexelsAssetSourceProvider.js';
+import { PexelsAssetSourceProvider, boundPexelsQuery, PEXELS_MAX_QUERY_LENGTH, isAllowedDownloadUrl } from '../../src/providers/asset/PexelsAssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 import { ASSET_FAILURE_KIND, isAssetAcquisitionFailure } from '../../src/providers/asset/AssetSourceProvider.js';
 import { validateAcquiredAsset } from '../../src/asset-provisioning/validate.js';
 
@@ -69,7 +70,7 @@ function makeFetch({ search, download = () => binaryResponse(200, IMG_BYTES) }) 
     if (u.startsWith('https://api.pexels.com/')) return typeof search === 'function' ? search(u, init) : search;
     return download(u, init);
   };
-  return { impl, calls };
+  return { impl: markTestTransport(impl), calls };
 }
 
 function provider(fetchImpl, over = {}) {
@@ -399,7 +400,8 @@ test('E: download failures -> DOWNLOAD_FAILURE; no empty or partial file is left
 test('E: a disk write failure cleans up and is a DOWNLOAD_FAILURE', async () => {
   const f = makeFetch({ search: jsonResponse(200, { photos: [photo()] }) });
   const removed = [];
-  const fsImpl = { ...fs, writeFileSync: () => { throw new Error('ENOSPC'); }, rmSync: (p) => removed.push(p) };
+  // Downloads now stream to a temp file (openSync seam) before atomic promotion.
+  const fsImpl = { ...fs, openSync: () => { throw new Error('ENOSPC'); }, rmSync: (p) => removed.push(p) };
   const { p, cleanup } = provider(f.impl, { fsImpl });
   try {
     const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
@@ -482,5 +484,222 @@ test('the provider never reports VERIFIED, whatever the response says', async ()
   try {
     const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
     assert.equal(r.verificationStatus, 'UNVERIFIED');
+  } finally { cleanup(); }
+});
+
+// ---- PIXABAY-DOWNLOAD-001 sweep: equivalent Pexels download hardening ----
+// The Pexels allowlist already existed; these pin the added credential/port/
+// IP-literal checks, manual per-hop redirects, streaming ceiling, download
+// timeout, and pinned-transport enforcement on the download path.
+test('S: isAllowedDownloadUrl rejects credentials, ports, IP literals and lookalikes', () => {
+  for (const ok of ['https://images.pexels.com/photos/1/x.jpg', 'https://player.vimeo.com/external/1.mp4?s=x']) {
+    assert.equal(isAllowedDownloadUrl(ok), true, ok);
+  }
+  for (const bad of [
+    'http://images.pexels.com/photos/1/x.jpg',
+    'https://user:pass@images.pexels.com/photos/1/x.jpg',
+    'https://images.pexels.com:8443/photos/1/x.jpg',
+    'https://127.0.0.1/x.jpg',
+    'https://[::1]/x.jpg',
+    'https://10.0.0.5/x.jpg',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://images.pexels.com.evil.example/x.jpg',
+    'https://fakepexels.com/x.jpg',
+    'not a url',
+  ]) {
+    assert.equal(isAllowedDownloadUrl(bad), false, bad);
+  }
+});
+
+test('R-B2: download allowlist is exact hosts from Pexels API docs (arbitrary subdomains rejected)', () => {
+  // Docs evidence (pexels.com/api/documentation examples): photo src.* on
+  // images.pexels.com, video_files[].link on player.vimeo.com. Nothing else.
+  for (const bad of [
+    'https://evil.pexels.com/photos/1/x.jpg',
+    'https://foo.vimeo.com/external/1.mp4',
+    'https://pexels.com/photos/1/x.jpg',
+    'https://www.pexels.com/photos/1/x.jpg',
+    'https://static-videos.pexels.com/videos/1/preview.jpg',
+    'https://images.pexels.com@evil.example/x.jpg',
+    'https://sub.images.pexels.com/photos/1/x.jpg',
+  ]) {
+    assert.equal(isAllowedDownloadUrl(bad), false, bad);
+  }
+});
+
+test('R-B2: a hit whose only download URLs are on unapproved subdomains is unusable, never fetched', async () => {
+  const hostile = photo({ src: { large2x: 'https://evil.pexels.com/photos/3573351/x.jpg', large: 'https://foo.vimeo.com/x.mp4' } });
+  const f = makeFetch({ search: jsonResponse(200, { photos: [hostile] }) });
+  const { p, cleanup } = provider(f.impl);
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.MALFORMED_RESPONSE);
+    assert.ok(!f.calls.some((c) => c.url.includes('evil.pexels.com') || c.url.includes('foo.vimeo.com')));
+  } finally { cleanup(); }
+});
+
+test('R-B3 search: manual redirect (Authorization never forwarded, exactly one request)', async () => {
+  const inits = [];
+  const f = makeFetch({
+    search: (url, init) => {
+      inits.push(init);
+      return { ok: false, status: 302, headers: { get: (h) => (h.toLowerCase() === 'location' ? 'http://127.0.0.1:9/secret' : null) }, text: async () => 'redirect', json: async () => ({}) };
+    },
+  });
+  const { p, cleanup } = provider(f.impl);
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.BAD_REQUEST);
+    assert.equal(f.calls.length, 1, 'redirect must never be followed');
+    assert.equal(inits[0].redirect, 'manual');
+    assert.equal(inits[0].headers.Authorization, KEY, 'auth header goes only to the pinned search request itself');
+  } finally { cleanup(); }
+});
+
+test('R-B3 search: oversized streamed JSON is rejected at the ceiling; body timeout fails closed', async () => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  try {
+    let cancelled = false;
+    let i = 0;
+    const chunks = [new Uint8Array(600), new Uint8Array(600), new Uint8Array(600)];
+    const f1 = makeFetch({
+      search: { ok: true, status: 200, headers: { get: () => null }, body: new ReadableStream({
+        pull(c) { if (i >= chunks.length) { c.close(); return; } c.enqueue(chunks[i++]); },
+        cancel() { cancelled = true; },
+      }) },
+    });
+    const s1 = provider(f1.impl, { maxSearchBytes: 1024 });
+    try {
+      const r = await s1.p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+      assert.equal(r.failure.kind, ASSET_FAILURE_KIND.MALFORMED_RESPONSE);
+      assert.match(r.failure.cause, /exceeds 1024 byte limit/);
+      assert.equal(cancelled, true);
+    } finally { s1.cleanup(); }
+
+    const f2 = makeFetch({
+      search: (url, init) => new Promise((_res, rej) => init.signal.addEventListener('abort', () => rej(init.signal.reason))),
+    });
+    const s2 = provider(f2.impl, { searchTimeoutMs: 25 });
+    try {
+      const t0 = Date.now();
+      const r = await s2.p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+      assert.equal(r.failure.kind, ASSET_FAILURE_KIND.NETWORK_FAILURE);
+      assert.ok(Date.now() - t0 < 5000);
+    } finally { s2.cleanup(); }
+  } finally { clearTimeout(keepAlive); }
+});
+
+test('S: a download redirect to an internal address is rejected and never fetched', async () => {
+  const f = makeFetch({
+    search: jsonResponse(200, { photos: [photo()] }),
+    download: () => ({ ok: false, status: 302, headers: { get: (h) => (h.toLowerCase() === 'location' ? 'http://169.254.169.254/latest/meta-data/' : null) }, body: { cancel: async () => {} } }),
+  });
+  const { p, cleanup } = provider(f.impl);
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.DOWNLOAD_FAILURE);
+    assert.match(r.failure.cause, /redirect to an unapproved host/);
+    assert.ok(!f.calls.some((c) => c.url.includes('169.254.169.254')), 'metadata URL must never be fetched');
+  } finally { cleanup(); }
+});
+
+test('S: an oversized streamed download is cancelled at the ceiling and writes no file', async () => {
+  let cancelled = false;
+  let i = 0;
+  const chunks = [new Uint8Array(600), new Uint8Array(600), new Uint8Array(600)];
+  const download = () => ({
+    ok: true, status: 200, headers: { get: () => null },
+    body: new ReadableStream({
+      pull(c) { if (i >= chunks.length) { c.close(); return; } c.enqueue(chunks[i++]); },
+      cancel() { cancelled = true; },
+    }),
+  });
+  const f = makeFetch({ search: jsonResponse(200, { photos: [photo()] }), download });
+  const { p, downloadDir, cleanup } = provider(f.impl, { maxDownloadBytes: 1024 });
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.DOWNLOAD_FAILURE);
+    assert.match(r.failure.cause, /size ceiling/);
+    assert.equal(cancelled, true);
+    assert.equal(fs.existsSync(downloadDir) ? fs.readdirSync(downloadDir).length : 0, 0);
+  } finally { cleanup(); }
+});
+
+test('S: a download that never answers is cut off by downloadTimeoutMs', async () => {
+  const keepAlive = setTimeout(() => {}, 5000);
+  const f = makeFetch({
+    search: jsonResponse(200, { photos: [photo()] }),
+    download: (_u, init) => new Promise((_res, rej) => init.signal.addEventListener('abort', () => rej(init.signal.reason))),
+  });
+  const { p, cleanup } = provider(f.impl, { downloadTimeoutMs: 25 });
+  try {
+    const t0 = Date.now();
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.DOWNLOAD_FAILURE);
+    assert.ok(Date.now() - t0 < 5000);
+  } finally { cleanup(); clearTimeout(keepAlive); }
+});
+
+test('S: an unbranded custom transport is refused at search (no silent fallback, nothing fetched)', async () => {
+  const fetched = [];
+  const rawFetch = async (url) => {
+    fetched.push(String(url));
+    if (String(url).startsWith('https://api.pexels.com/')) return jsonResponse(200, { photos: [photo()] });
+    throw new Error('download URL must never reach an unbranded transport');
+  };
+  const { p, cleanup } = provider(rawFetch);
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.failure.kind, ASSET_FAILURE_KIND.NETWORK_FAILURE);
+    assert.match(r.failure.cause, /search transport refused/);
+    assert.deepEqual(fetched, [], 'an unbranded transport must never be called at all');
+  } finally { cleanup(); }
+});
+
+test('S/stream-to-file: partial write and rename failures clean the temp file and promote nothing', async () => {
+  const streamDownload = () => {
+    let i = 0;
+    const chunks = [new Uint8Array(100), new Uint8Array(100), new Uint8Array(100)];
+    return {
+      ok: true, status: 200, headers: { get: () => null },
+      body: new ReadableStream({
+        pull(c) { if (i >= chunks.length) { c.close(); return; } c.enqueue(chunks[i++]); },
+      }),
+    };
+  };
+  for (const [label, fsImpl] of [
+    ['partial write', { ...fs, writeSync: (() => { let n = 0; return (fd, buf, ...rest) => { n++; if (n === 2) throw new Error('ENOSPC'); return fs.writeSync(fd, buf, ...rest); }; })() }],
+    ['rename', { ...fs, renameSync: () => { throw new Error('EXDEV'); } }],
+  ]) {
+    const f = makeFetch({ search: jsonResponse(200, { photos: [photo()] }), download: streamDownload });
+    const { p, downloadDir, cleanup } = provider(f.impl, { fsImpl });
+    try {
+      const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+      assert.equal(r.failure.kind, ASSET_FAILURE_KIND.DOWNLOAD_FAILURE, label);
+      assert.match(r.failure.cause, /could not be written to disk/, label);
+      assert.deepEqual(fs.existsSync(downloadDir) ? fs.readdirSync(downloadDir) : [], [], `${label}: no temp or partial asset may remain`);
+    } finally { cleanup(); }
+  }
+});
+
+test('S/stream-to-file: successful download checksum matches independently computed SHA-256 of streamed bytes', async () => {
+  const expected = Buffer.concat([Buffer.from('part-one-'), Buffer.from('part-two')]);
+  let i = 0;
+  const chunks = [expected.subarray(0, 9), expected.subarray(9)];
+  const f = makeFetch({
+    search: jsonResponse(200, { photos: [photo()] }),
+    download: () => ({
+      ok: true, status: 200, headers: { get: () => null },
+      body: new ReadableStream({
+        pull(c) { if (i >= chunks.length) { c.close(); return; } c.enqueue(chunks[i++]); },
+      }),
+    }),
+  });
+  const { p, cleanup } = provider(f.impl);
+  try {
+    const r = await p.acquireVisualAsset({ query: 'x', assetTypes: ['image'] });
+    assert.equal(r.assetType, 'image');
+    assert.equal(r.checksum, crypto.createHash('sha256').update(expected).digest('hex'));
+    assert.deepEqual(fs.readFileSync(r.location), expected);
   } finally { cleanup(); }
 });

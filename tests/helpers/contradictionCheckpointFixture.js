@@ -7,6 +7,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Shared fixture for the CONTRADICTION_PERSISTED checkpoint tests (Pass 40).
 // Three authoritative sources -> three distinct load-bearing FACT claims ->
@@ -46,7 +47,7 @@ const BODIES = {
   [URLS[1]]: '<html><body>The second outlet confirmed the quarterly results today.</body></html>',
   [URLS[2]]: '<html><body>The third outlet summarised the quarterly results today.</body></html>'
 };
-const fetchImpl = async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => BODIES[url] });
+const fetchImpl = markTestTransport(async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => BODIES[url] }));
 
 /** Extraction call n returns claim n (then repeats the last one for any later LLM call). */
 export function claimRouter() {

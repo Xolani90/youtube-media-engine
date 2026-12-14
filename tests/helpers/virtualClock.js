@@ -13,6 +13,8 @@
 // always takes at least 1ms when it was requested for >= 1ms, mirroring
 // setTimeout's 1ms floor.
 
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
+
 export function createVirtualClock({ start = 1_000_000, jitter = () => 0 } = {}) {
   let now = start;
   let seq = 0;
@@ -73,10 +75,13 @@ export function createPacingRig({ jitter } = {}) {
       pacingSleepImpl: async (ms) => { pacingCalls.push(ms); await clock.sleep(ms); }
     },
     wrapFetch(fetchImpl) {
-      return (...args) => {
+      // Branded: wrapFetch returns a NEW function identity, which the
+      // production transport contract (resolveSafeFetch) correctly refuses
+      // unless the test double is explicitly declared.
+      return markTestTransport((...args) => {
         starts.push(clock.now());
         return fetchImpl(...args);
-      };
+      });
     }
   };
 }

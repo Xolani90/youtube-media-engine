@@ -9,6 +9,7 @@ import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
 import { OpportunitySource } from '../../src/providers/opportunity/OpportunitySource.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runAutonomousEntrypoint, RUN_FAILED_DECISION } from '../../src/index.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 /**
  * Run 3 (2026-11-07) failed in Discovery with "All eligible LLM providers failed. Failures: gemini-free:
@@ -62,13 +63,13 @@ const netError = () => new TypeError('fetch failed', { cause: Object.assign(new 
 /** Real router + real GeminiProvider; `script` decides each fetch outcome in order. */
 function geminiRouter(script) {
   const calls = { fetch: 0, sleeps: [] };
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     const step = script[Math.min(calls.fetch, script.length - 1)];
     calls.fetch++;
     if (step === 'NET') throw netError();
     if (typeof step === 'number') return status(step);
     return ok(PROPOSITION);
-  };
+  });
   const router = new LLMRouter({
     priority: ['gemini-free'], allowPaidProviders: false,
     registry: {

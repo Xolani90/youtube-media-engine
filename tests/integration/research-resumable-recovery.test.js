@@ -16,6 +16,7 @@ import {
   classifyFailureDetail, classifyProviderError, classifyExtractionFailure, failureBasis,
   RESEARCH_FAILURE_NATURE as NATURE, ISOLATE
 } from '../../src/research/researchFailure.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
 
 // ADR-0039 (B4): resumable Research recovery. Provider/infrastructure failure
@@ -44,10 +45,10 @@ function seed(storage) {
 }
 const count = (storage, sql, params = []) => storage.get(sql, params).n;
 const pageFor = (marker) => `<html><body>An independent report covering the product topic in some detail. ${marker}</body></html>`;
-const fakeFetch = async (url) => ({
+const fakeFetch = markTestTransport(async (url) => ({
   ok: true, status: 200, headers: { get: () => 'text/html' },
   text: async () => pageFor(String(url).includes('publisher-one') ? 'MARKERALPHA' : 'MARKERBETA')
-});
+}));
 
 const INITIAL_QUERY = buildResearchQuery('Acme Widget', 'Did Acme launch Widget?');
 class CountingSources extends ResearchSourceProvider {

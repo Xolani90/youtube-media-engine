@@ -12,6 +12,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { assessContent, CONTENT_VERDICT } from '../../src/research/contentAssessment.js';
 import { retrieveSource } from '../../src/research/retrieval.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 import { classifySourceRole, assessEvidenceAdmissibility } from '../../src/research/sourceClassification.js';
 import { runAutonomousEntrypoint } from '../../src/index.js';
 import { config } from '../../src/config/index.js';
@@ -39,7 +40,7 @@ test('Pass 46.1: every login/account-wall phrase is BOILERPLATE, not substantive
 
 test('Pass 46.1: a Facebook-style login wall retrieves as CONTENT_UNPARSEABLE, not SUCCESS', async () => {
   const res = { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>Log into Facebook to see more.</body></html>' };
-  const r = await retrieveSource('https://www.facebook.com/x/posts/1', { fetchImpl: async () => res, readerBaseUrl: null });
+  const r = await retrieveSource('https://www.facebook.com/x/posts/1', { fetchImpl: markTestTransport(async () => res), readerBaseUrl: null });
   assert.equal(r.status, 'CONTENT_UNPARSEABLE');
   assert.equal(r.content, null);
 });
@@ -59,8 +60,8 @@ test('Pass 46.1: reader fallback behaviour is unchanged for a login wall (one at
   let calls = 0;
   const res = { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>Sign in to continue.</body></html>' };
   const r = await retrieveSource('https://a.com/x', {
-    fetchImpl: async () => res, readerBaseUrl: 'https://reader.example/',
-    readerFetchImpl: async () => { calls++; return { ok: true, status: 200, text: async () => 'Sign in to continue.' }; }
+    fetchImpl: markTestTransport(async () => res), readerBaseUrl: 'https://reader.example/',
+    readerFetchImpl: markTestTransport(async () => { calls++; return { ok: true, status: 200, text: async () => 'Sign in to continue.' }; })
   });
   assert.equal(calls, 1);
   assert.equal(r.status, 'CONTENT_UNPARSEABLE');
@@ -121,7 +122,7 @@ test('Pass 46.1: the autonomous entrypoint hands the research stage the configur
       'https://blog.google/login-gated': '<html><body>Sign in to continue.</body></html>',
       'https://www.cnbc.com/a': '<html><body>CNBC reported that Google announced Gemini 4 Argon on Tuesday.</body></html>'
     };
-    const fetchImpl = async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => pages[url] });
+    const fetchImpl = markTestTransport(async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => pages[url] }));
     const llmRouter = { complete: async () => ({ providerUsed: 's', result: { text: '[]', model: 's' } }) };
     const result = await runResearchProject({
       storage, opportunityId, sourceProvider: new StubProvider(Object.keys(pages)), llmRouter,

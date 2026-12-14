@@ -11,6 +11,7 @@ import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
 import { OpportunitySource } from '../../src/providers/opportunity/OpportunitySource.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runAutonomousEntrypoint, classifyRunFailure, RUN_FAILED_DECISION } from '../../src/index.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 /**
  * GENUINE errors, not hand-built shapes: Node's real fetch (undici) is pointed at local sockets that refuse,
@@ -47,7 +48,7 @@ after(() => { resetServer?.close(); statusServer?.close(); });
 /** Real GeminiProvider whose request URL is redirected; `target(init)` returns the real fetch promise. */
 function routerTo(target) {
   const calls = { fetch: 0 };
-  const fetchImpl = (url, init) => { calls.fetch++; return target(init); };
+  const fetchImpl = markTestTransport((url, init) => { calls.fetch++; return target(init); });
   const router = new LLMRouter({
     priority: ['gemini-free'], allowPaidProviders: false,
     registry: { 'gemini-free': () => new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'test-key-not-real', sleepImpl: async () => {}, pacingSleepImpl: async () => {} }) }

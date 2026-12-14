@@ -6,6 +6,7 @@ import { retrieveSource } from '../../src/research/retrieval.js';
 import { classifySourceRole, assessEvidenceAdmissibility } from '../../src/research/sourceClassification.js';
 import { buildSourceProvenance, parseSourceProvenance } from '../../src/research/sourceProvenance.js';
 import { scoreClaimSourceRelevance, sourceTokenSet, selectCandidateSources } from '../../src/research/evidenceVerification.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const html = (b) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => `<html><body>${b}</body></html>` });
 const ARTICLE = 'Google announced Gemini 4 Argon on September 30, 2026 with new reasoning features.';
@@ -19,26 +20,26 @@ test('assessContent: short real sentence is substantive; chrome and wrappers are
 
 test('substantive plain page never touches the fallback', async () => {
   let readerCalls = 0;
-  const r = await retrieveSource('https://a.com/x', { fetchImpl: async () => html(ARTICLE), readerBaseUrl: 'https://reader.example/', readerFetchImpl: async () => { readerCalls++; return html(ARTICLE); } });
+  const r = await retrieveSource('https://a.com/x', { fetchImpl: markTestTransport(async () => html(ARTICLE)), readerBaseUrl: 'https://reader.example/', readerFetchImpl: markTestTransport(async () => { readerCalls++; return html(ARTICLE); }) });
   assert.equal(r.status, 'SUCCESS'); assert.equal(r.retrievalMethod, 'plain'); assert.equal(readerCalls, 0);
 });
 
 test('boilerplate triggers exactly one fallback; success returns reader text', async () => {
   let readerCalls = 0;
-  const r = await retrieveSource('https://a.com/x', { fetchImpl: async () => html('Loading'), readerBaseUrl: 'https://reader.example/', readerFetchImpl: async (u) => { readerCalls++; assert.ok(u.startsWith('https://reader.example/https://a.com/x')); return { ok: true, status: 200, text: async () => ARTICLE }; } });
+  const r = await retrieveSource('https://a.com/x', { fetchImpl: markTestTransport(async () => html('Loading')), readerBaseUrl: 'https://reader.example/', readerFetchImpl: markTestTransport(async (u) => { readerCalls++; assert.ok(u.startsWith('https://reader.example/https://a.com/x')); return { ok: true, status: 200, text: async () => ARTICLE }; }) });
   assert.equal(r.status, 'SUCCESS'); assert.equal(r.retrievalMethod, 'reader_fallback'); assert.equal(readerCalls, 1);
   assert.equal(r.fallback.attempted, true); assert.equal(r.fallback.success, true);
 });
 
 test('fallback failure or weak reader text fails closed as CONTENT_UNPARSEABLE (never retryable FAILED)', async () => {
-  for (const readerFetchImpl of [async () => { throw new Error('boom'); }, async () => ({ ok: true, status: 200, text: async () => 'Loading' })]) {
-    const r = await retrieveSource('https://a.com/x', { fetchImpl: async () => html('Loading'), readerBaseUrl: 'https://reader.example/', readerFetchImpl });
+  for (const readerFetchImpl of [markTestTransport(async () => { throw new Error('boom'); }), markTestTransport(async () => ({ ok: true, status: 200, text: async () => 'Loading' }))]) {
+    const r = await retrieveSource('https://a.com/x', { fetchImpl: markTestTransport(async () => html('Loading')), readerBaseUrl: 'https://reader.example/', readerFetchImpl });
     assert.equal(r.status, 'CONTENT_UNPARSEABLE'); assert.equal(r.fallback.attempted, true); assert.equal(r.fallback.success, false);
   }
 });
 
 test('fallback disabled by default: no attempt recorded', async () => {
-  const r = await retrieveSource('https://a.com/x', { fetchImpl: async () => html('Loading'), readerBaseUrl: null });
+  const r = await retrieveSource('https://a.com/x', { fetchImpl: markTestTransport(async () => html('Loading')), readerBaseUrl: null });
   assert.equal(r.status, 'CONTENT_UNPARSEABLE'); assert.equal(r.fallback.attempted, false);
 });
 

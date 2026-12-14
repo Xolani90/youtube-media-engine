@@ -6,6 +6,7 @@ import {
 import { LLMRouter } from '../../src/providers/llm/router.js';
 import { createVirtualClock } from '../helpers/virtualClock.js';
 import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const SECRET_PROMPT = 'SUPER-SECRET-PROMPT-TEXT with spaces';
 const SECRET_KEY = 'gsk_SECRET_API_KEY_123';
@@ -167,7 +168,7 @@ test('GeminiProvider: 429 retry path marks request/status, sleep delay and body;
       { ok: false, status: 429, headers: { get: (h) => (h === 'retry-after' ? '7' : null) }, text: async () => '{"error":{"message":"rate limited"}}' },
       { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ responseId: 'req-1', modelVersion: 'm1', candidates: [{ content: { parts: [{ text: 'hello' }] } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 2 } }) }
     ];
-    return async () => responses.shift();
+    return markTestTransport(async () => responses.shift());
   };
   const run = () => {
     const sleeps = [];

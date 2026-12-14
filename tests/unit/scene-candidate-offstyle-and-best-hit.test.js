@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildHitScreen } from '../../src/asset-provisioning/candidateGate.js';
 import { PixabayAssetSourceProvider } from '../../src/providers/asset/PixabayAssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const NARRATION = 'A franchisee cut cash reconciliation time with automated workflows in the restaurant.';
 
@@ -41,9 +42,9 @@ function fakeFetch(hits, seen = []) {
     downloads++;
     return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(`bytes-${url}`) };
   };
-  return { impl, downloads: () => downloads };
+  return { impl: markTestTransport(impl), downloads: () => downloads };
 }
-const hit = (id, tags) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn/${id}.jpg` });
+const hit = (id, tags) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn.pixabay.com/${id}.jpg` });
 
 test('provider: with a screen it asks for a wider pool and picks the best-matching accepted hit', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'best-'));

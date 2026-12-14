@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { main } from '../../scripts/check-publisher-feed-live.js';
 import { feedXml } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
-const run = async (impl, argv = []) => { const lines = []; const code = await main({ argv, out: (l) => lines.push(l), fetchImpl: impl }); return { code, text: lines.join('\n') }; };
+const run = async (impl, argv = []) => { const lines = []; const code = await main({ argv, out: (l) => lines.push(l), fetchImpl: markTestTransport(impl) }); return { code, text: lines.join('\n') }; };
 
 test('live check prints status, byte count, PASS and item count for a valid feed; one request; no DB', async () => {
   const xml = feedXml([{ link: 'https://openai.com/a' }, { link: 'https://openai.com/b' }]);

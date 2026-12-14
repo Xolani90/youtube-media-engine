@@ -11,6 +11,7 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // ADR-0039 (B4): resumable Research recovery. Provider/infrastructure failure
 // must never masquerade as a completed (or INSUFFICIENT_EVIDENCE) result, and a
@@ -38,10 +39,10 @@ function seed(storage) {
 }
 const count = (storage, sql, params = []) => storage.get(sql, params).n;
 const pageFor = (marker) => `<html><body>An independent report covering the product topic in some detail. ${marker}</body></html>`;
-const fakeFetch = async (url) => ({
+const fakeFetch = markTestTransport(async (url) => ({
   ok: true, status: 200, headers: { get: () => 'text/html' },
   text: async () => pageFor(String(url).includes('publisher-one') ? 'MARKERALPHA' : 'MARKERBETA')
-});
+}));
 
 
 class OneSource extends ResearchSourceProvider {
@@ -60,7 +61,7 @@ test('real Gemini adapter timeout (real undici, in-flight abort) -> Research att
     await storage.migrate();
     const oppId = seed(storage);
     let clock = 0;
-    const fetchImpl = async (_u, init) => {
+    const fetchImpl = markTestTransport(async (_u, init) => {
       const seen = new Promise((resolve) => { onRequest = resolve; });
       const inFlight = fetch(`${base}/x`, init); inFlight.catch(() => {});
       await seen;                                                // the request reached the server: genuinely in flight
@@ -69,7 +70,7 @@ test('real Gemini adapter timeout (real undici, in-flight abort) -> Research att
       assert.equal(init.signal.aborted, true);
       assert.equal(init.signal.reason.name, 'TimeoutError');
       return inFlight;
-    };
+    });
     const registry = { 'gemini-free': () => new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'k', sleepImpl: async (ms) => { clock += ms; }, nowImpl: () => clock }) };
     const router = new LLMRouter({ priority: ['gemini-free'], allowPaidProviders: false, registry });
 

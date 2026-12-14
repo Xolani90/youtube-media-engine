@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { YouTubeAnalyticsAdapter, isValidIsoDate } from '../../src/analytics/youtube/YouTubeAnalyticsAdapter.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const RET_H = [
   { name: 'elapsedVideoTimeRatio', columnType: 'DIMENSION', dataType: 'STRING' },
@@ -13,12 +14,12 @@ const ARGS = { videoId: 'vidAAAAAAA1', periodStart: '2026-09-02', periodEnd: '20
 
 function harness({ report, token = () => okJson({ access_token: 'tok' }), credentials = { clientId: 'c', clientSecret: 's', refreshToken: 'r' } }) {
   const log = { tokenCalls: 0, reportCalls: 0, sleeps: [], auth: [] };
-  const fetchImpl = async (url, init) => {
+  const fetchImpl = markTestTransport(async (url, init) => {
     if (String(url).startsWith('https://oauth2.googleapis.com/token')) { log.tokenCalls += 1; return token(log.tokenCalls); }
     log.reportCalls += 1;
     log.auth.push(init?.headers?.Authorization);
     return report(log.reportCalls);
-  };
+  });
   const adapter = new YouTubeAnalyticsAdapter({ fetchImpl, sleepImpl: async (ms) => { log.sleeps.push(ms); }, credentialsProvider: () => credentials });
   return { adapter, log };
 }

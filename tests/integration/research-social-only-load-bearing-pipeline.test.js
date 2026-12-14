@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const SOCIAL = 'https://www.instagram.com/reel/xyz/';
 const AUTH = 'https://acme.com/post';
@@ -18,7 +19,7 @@ const BODIES = {
   [SOCIAL]: `<html><body>MARK_SOCIAL ${SOCIAL_CLAIM} Fans are sharing the reel widely across the platform today.</body></html>`,
   [AUTH]: `<html><body>MARK_AUTH ${AUTH_CLAIM} The company published the full details in its official announcement.</body></html>`
 };
-const fetchImpl = async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => BODIES[url] });
+const fetchImpl = markTestTransport(async (url) => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => BODIES[url] }));
 
 class Provider extends ResearchSourceProvider {
   get id() { return 'social-only-stub'; }

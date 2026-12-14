@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { RssSource } from '../../src/providers/opportunity/RssSource.js';
 import { RSS_ADMISSION } from '../../src/discovery/constants.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // ADR-0038: RSS admission workload bounds -- per-feed cap 50, global cap 100,
 // configured feed order, no redistribution of unused per-feed capacity.
@@ -15,13 +16,13 @@ function feedXml(n, { prefix = 'item' } = {}) {
 }
 
 function stubFetch(feedContents) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true,
     async text() {
       if (!(url in feedContents)) throw new Error(`unexpected fetch for ${url}`);
       return feedContents[url];
     }
-  });
+  }));
 }
 
 test('per-feed cap: a feed with MORE than 50 items admits exactly 50 and reports the ceiling', async () => {
@@ -95,10 +96,10 @@ test('global cap reached mid-run: a later configured feed is never processed at 
   let feedCFetched = false;
   const source = new RssSource({
     feedUrls: [feedA, feedB, feedC],
-    fetchImpl: async (url) => {
+    fetchImpl: markTestTransport(async (url) => {
       if (url === feedC) feedCFetched = true;
       return { ok: true, async text() { return feedXml(25, { prefix: url }); } };
-    }
+    })
   });
 
   const { candidates, ceilings } = await source.fetchCandidates();
@@ -113,10 +114,10 @@ test('broken-feed isolation is unaffected by admission caps: a failing feed does
   const goodFeed = 'https://feed.test/good';
   const source = new RssSource({
     feedUrls: [badFeed, goodFeed],
-    fetchImpl: async (url) => {
+    fetchImpl: markTestTransport(async (url) => {
       if (url === badFeed) return { ok: false, status: 500, async text() { return ''; } };
       return { ok: true, async text() { return feedXml(5); } };
-    }
+    })
   });
 
   const { candidates, failures, ceilings } = await source.fetchCandidates();

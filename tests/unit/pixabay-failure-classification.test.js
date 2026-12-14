@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { PixabayAssetSourceProvider } from '../../src/providers/asset/PixabayAssetSourceProvider.js';
 import { ASSET_FAILURE_KIND, assetAcquisitionFailure, isAssetAcquisitionFailure, redactSecrets } from '../../src/providers/asset/AssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const SECRET = 'SECRET-PIXABAY-KEY-9f8e7d6c';
 const QUERY = 'battery factory construction, industrial plant, workers';
@@ -16,7 +17,7 @@ const isSearch = (url) => url.startsWith('https://pixabay.com/api/');
 const dir = () => path.join(os.tmpdir(), `pixabay-fail-${Date.now()}-${Math.random()}`);
 
 function make(fetchImpl, apiKey, downloadDir = dir()) {
-  return new PixabayAssetSourceProvider({ fetchImpl, apiKeyProvider: () => apiKey, downloadDir });
+  return new PixabayAssetSourceProvider({ fetchImpl: markTestTransport(fetchImpl), apiKeyProvider: () => apiKey, downloadDir });
 }
 async function run(fetchImpl, ...keyArg) {
   const apiKey = keyArg.length ? keyArg[0] : SECRET;

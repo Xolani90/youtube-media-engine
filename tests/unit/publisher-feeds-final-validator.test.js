@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseFeedStrict, MAX_DEPTH } from '../../src/publisherFeeds/feedValidate.js';
 import { fetchPublisherFeed } from '../../src/publisherFeeds/feedClient.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 import { FEED_FAILURE } from '../../src/publisherFeeds/constants.js';
 
 const L = 'https://openai.com/index/a';
@@ -120,7 +121,7 @@ test('nesting depth is bounded', () => {
 test('one bad item rejects the whole feed through fetchPublisherFeed (no partial annotations)', async () => {
   const FEED = { id: 'openai-news', feedUrl: 'https://openai.com/news/rss.xml', hosts: ['openai.com'] };
   const xml = rss(item(L) + '<item><title>bad</title></item>' + item(L2));
-  const r = await fetchPublisherFeed(FEED, { fetchImpl: async () => new Response(xml, { status: 200 }) });
+  const r = await fetchPublisherFeed(FEED, { fetchImpl: markTestTransport(async () => new Response(xml, { status: 200 })) });
   assert.equal(r.reason, FEED_FAILURE.MALFORMED_FEED);
   assert.equal(r.items, undefined);
 });

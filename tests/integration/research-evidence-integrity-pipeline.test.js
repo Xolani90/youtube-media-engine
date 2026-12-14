@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Real-path regression tests for the evidence-integrity fixes. Everything
 // here is local and deterministic: a temp SQLite DB, a stub source
@@ -56,11 +57,11 @@ class UrlListProvider extends ResearchSourceProvider {
 }
 
 function fakeFetch() {
-  return async () => ({
+  return markTestTransport(async () => ({
     ok: true, status: 200,
     headers: { get: () => 'text/html' },
     text: async () => '<html><body>Acme reported $1B in Q3 revenue.</body></html>'
-  });
+  }));
 }
 
 function claimRouter(claimsToReturn) {

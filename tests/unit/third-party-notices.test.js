@@ -23,7 +23,9 @@ const REQUIRED = [
   ['JEMA diagnostics', /^## JEMA-derived media QA diagnostics/m],
   ['vidlint', /^## vidlint/m],
   ['smartcrop', /^## Smartcrop/m],
-  ['YouTube Bulk Uploader ledger', /^## YouTube Bulk Uploader upload-ledger concepts/m]
+  ['YouTube Bulk Uploader ledger', /^## YouTube Bulk Uploader upload-ledger concepts/m],
+  ['ipaddr.js donor cross-check', /^## ipaddr\.js special-range cross-check/m],
+  ['Google News URL decoder', /^## Google News URL decoder/m]
 ];
 
 for (const [name, heading] of REQUIRED) {
@@ -128,6 +130,21 @@ test('YouTube Bulk Uploader notice records repository, pinned commit, licence, h
   assert.match(sec, /src\/publication\/uploadLedger\.js/);
   assert.match(sec, /src\/publication\/reconciliation\.js/);
   assert.match(sec, /adapted/i);
+  assert.ok(sec.includes('Permission is hereby granted, free of charge'));
+  assert.ok(sec.includes('THE SOFTWARE IS PROVIDED "AS IS"'));
+  assert.ok(sec.includes('WITHOUT WARRANTY OF ANY KIND'));
+});
+
+test('ipaddr.js donor notice records repository, version/integrity, licence, holder, non-shipped oracle role and full MIT text', () => {
+  const sec = section('ipaddr.js special-range cross-check');
+  assert.match(sec, /https:\/\/github\.com\/whitequark\/ipaddr\.js/);
+  assert.match(sec, /2\.5\.0/);
+  assert.match(sec, /7d4b6c39f9392fb61cf807de6e425e22c10e061f/);
+  assert.match(sec, /\bMIT\b/);
+  assert.match(sec, /Copyright \(C\) 2011-2017 whitequark/);
+  assert.match(sec, /not a runtime dependency/i);
+  assert.match(sec, /src\/network\/ssrfGuard\.js/);
+  assert.match(sec, /tests\/unit\/ssrf-pinned-transport-local\.test\.js/);
   assert.ok(sec.includes('Permission is hereby granted, free of charge'));
   assert.ok(sec.includes('THE SOFTWARE IS PROVIDED "AS IS"'));
   assert.ok(sec.includes('WITHOUT WARRANTY OF ANY KIND'));

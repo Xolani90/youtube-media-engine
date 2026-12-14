@@ -139,6 +139,41 @@ test('a primary that resolves before the timeout wins the race: its result is us
   assert.deepEqual(result.candidates, [{ url: 'https://example.com/p', title: 'P', snippet: 'p' }]);
 });
 
+test('stampProviderId (opt-in): primary candidates carry the primary id; default remains unstamped', async () => {
+  const primary = stubProvider('google-news-rss', async () => ({
+    candidates: [{ url: 'https://example.com/p', title: 'P', snippet: 'p' }],
+    failures: []
+  }));
+  const fallback = stubProvider('gdelt', async () => ({
+    candidates: [{ url: 'https://example.com/f', title: 'F', snippet: 'f' }],
+    failures: []
+  }));
+
+  const unstamped = new FallbackResearchSourceProvider({ primary, fallback });
+  const r1 = await unstamped.discoverCandidates({ query: 'q', maxResults: 5 });
+  assert.deepEqual(r1.candidates, [{ url: 'https://example.com/p', title: 'P', snippet: 'p' }]);
+
+  const stamped = new FallbackResearchSourceProvider({ primary, fallback, stampProviderId: true });
+  const r2 = await stamped.discoverCandidates({ query: 'q', maxResults: 5 });
+  assert.deepEqual(r2.candidates, [{ url: 'https://example.com/p', title: 'P', snippet: 'p', providerId: 'google-news-rss' }]);
+});
+
+test('stampProviderId (opt-in): fallback candidates carry the fallback id when primary yields nothing', async () => {
+  const primary = stubProvider('google-news-rss', async () => ({
+    candidates: [],
+    failures: [{ error: 'resolved=0' }]
+  }));
+  const fallback = stubProvider('gdelt', async () => ({
+    candidates: [{ url: 'https://example.com/f', title: 'F', snippet: 'f' }],
+    failures: []
+  }));
+
+  const provider = new FallbackResearchSourceProvider({ primary, fallback, stampProviderId: true });
+  const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
+  assert.deepEqual(result.candidates, [{ url: 'https://example.com/f', title: 'F', snippet: 'f', providerId: 'gdelt' }]);
+  assert.deepEqual(result.failures, [{ error: 'resolved=0' }]);
+});
+
 test('id composes both wrapped providers\' ids', () => {
   const primary = stubProvider('tavily', async () => ({}));
   const fallback = stubProvider('duckduckgo', async () => ({}));

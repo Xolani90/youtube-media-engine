@@ -9,6 +9,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { verifyClaimAgainstSources } from '../../src/research/evidenceVerification.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Pass 44 regression: corroboration is earned from claim TEXT vs source TEXT.
 // Identity / fingerprint / convergence is NOT a prerequisite. Everything is
@@ -54,11 +55,11 @@ class ScriptedProvider extends ResearchSourceProvider {
 }
 
 function pagesFetch(pages) {
-  return async (url) => {
+  return markTestTransport(async (url) => {
     const text = pages[url];
     if (text === undefined) return { ok: false, status: 404, headers: { get: () => 'text/html' }, text: async () => '' };
     return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => `<html><body>${text}</body></html>` };
-  };
+  });
 }
 
 /**

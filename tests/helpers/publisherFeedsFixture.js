@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 export function tmpDbPath(tag = 'pubfeeds') {
   return path.join(os.tmpdir(), `${tag}-${Date.now()}-${Math.random().toString(16).slice(2)}.db`);
@@ -60,10 +61,10 @@ export function feedXml(items) {
 
 export function okFetch(xml, status = 200) {
   const calls = [];
-  const impl = async (url, init) => {
+  const impl = markTestTransport(async (url, init) => {
     calls.push({ url, init });
     return new Response(xml === '' ? null : xml, { status });
-  };
+  });
   impl.calls = calls;
   return impl;
 }

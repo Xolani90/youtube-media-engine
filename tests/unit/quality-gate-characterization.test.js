@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { runQualityGate } from '../../src/quality-gate/pipeline.js';
 
 // This fake exercises call/result contracts only; rollback needs SQLite.
-function fakeStorage({ initialState = 'ORIGINALITY_CHECK', transactionState = initialState, transactionScriptId = 'script-1', firstChanges = 1, secondChanges = 1, firstError, secondError, logError, factCheckStatus = 'PASS' } = {}) {
+function fakeStorage({ initialState = 'ORIGINALITY_CHECK', transactionState = initialState, transactionScriptId = 'script-1', firstChanges = 1, secondChanges = 1, firstError, secondError, logError, factCheckStatus = 'PASS', quarantined = false } = {}) {
   const calls = [];
   let versionReads = 0;
   let updateCount = 0;
@@ -12,7 +12,7 @@ function fakeStorage({ initialState = 'ORIGINALITY_CHECK', transactionState = in
     calls,
     get(sql, params = []) {
       if (sql.includes('SELECT id FROM content_versions')) return { id: 'cv-1' };
-      if (sql.includes('stage_retry_state')) return undefined;
+      if (sql.includes('stage_retry_state')) return quarantined ? { quarantined_at: '2026-01-01T00:00:00.000Z' } : undefined;
       if (sql.includes('FROM content_versions WHERE content_brief_id = ?')) {
         versionReads += 1;
         return { id: 'cv-1', content_brief_id: params[0], script_id: versionReads === 1 ? 'script-1' : transactionScriptId, state: versionReads === 1 ? initialState : transactionState };
@@ -87,7 +87,17 @@ test('C6/C10: wrong initial state is an unlogged non-transition', () => {
   assert.equal(logs(storage).length, 0);
 });
 
-test.skip('C7: quarantine refusal is deferred until it contains behavioural assertions');
+test('C7: quarantined content version is refused with a QUARANTINE_REFUSED log and no transition', () => {
+  const storage = fakeStorage({ quarantined: true });
+  const result = runQualityGate({ storage, contentBriefId: 'brief-1' });
+  assert.deepEqual(
+    { outcome: result.outcome, reason: result.reason, transitioned: result.transitioned },
+    { outcome: 'QUARANTINED', reason: 'QUALITY_GATE_QUARANTINED', transitioned: false },
+  );
+  assert.equal(updates(storage).length, 0, 'no lifecycle update may be attempted for a quarantined version');
+  assert.equal(logs(storage).length, 1);
+  assert.equal(logs(storage)[0].params[4], 'QUARANTINE_REFUSED');
+});
 
 test('C8/C9: missing or changed transaction identity throws', () => {
   const missing = fakeStorage();
@@ -107,7 +117,7 @@ test('C11/C12/C13: update and decision-log exceptions propagate', () => {
   assert.throws(() => runQualityGate({ storage: fakeStorage({ logError: new Error('log failed') }), contentBriefId: 'brief-1' }), /log failed/);
 });
 
-test.skip('C14–C19: individual check behaviour remains covered by quality-gate-checks.test.js');
+test('C14–C19: individual check behaviour remains covered by quality-gate-checks.test.js', { skip: 'covered by tests/unit/quality-gate-checks.test.js (checkFactCheck/checkOriginalityEvidence/checkAssetRights); not duplicated here' });
 
 test('C20: entry record precedes the aggregate record', () => {
   const storage = fakeStorage();

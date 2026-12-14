@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { fetchPublisherFeed } from '../../src/publisherFeeds/feedClient.js';
 import { validateFeedStructure, parseFeedStrict } from '../../src/publisherFeeds/feedValidate.js';
 import { FEED_FAILURE } from '../../src/publisherFeeds/constants.js';
 import { feedXml } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const FEED = { id: 'openai-news', feedUrl: 'https://openai.com/news/rss.xml', hosts: ['openai.com'] };
-const ok = (xml) => async () => new Response(xml, { status: 200 });
+const ok = (xml) => markTestTransport(async () => new Response(xml, { status: 200 }));
 const L1 = 'https://openai.com/index/a';
 const L2 = 'https://openai.com/index/b';
 const item = (link, extra = '') => `<item><title>T</title><link>${link}</link><guid>${link}</guid>${extra}</item>`;
@@ -95,4 +97,133 @@ test('non-feed documents keep their existing classifications; zero items stays n
 
 test('validateFeedStructure: unit-level negatives for empty and non-string input', () => {
   for (const v of ['', '   ', null, undefined, 5]) assert.equal(validateFeedStructure(v).ok, false);
+});
+
+test('SSRF: literal private/loopback publisher feed hosts are never fetched (§7.3)', async () => {
+  for (const feedUrl of [
+    'http://127.0.0.1/feed.xml',
+    'http://169.254.169.254/feed.xml',
+    'http://10.0.0.5/feed.xml',
+    'http://192.0.2.1/feed.xml',
+    'http://[::1]/feed.xml',
+    'http://[2002:7f00:1::]/feed.xml',
+    'http://2130706433/feed.xml',
+  ]) {
+    let calls = 0;
+    const fetchImpl = markTestTransport(async () => { calls++; return new Response(feedXml([{ link: L1 }]), { status: 200 }); });
+    const r = await fetchPublisherFeed({ id: 'x', feedUrl, hosts: ['x.example'] }, { fetchImpl });
+    assert.equal(r.ok, false, feedUrl);
+    assert.equal(r.reason, FEED_FAILURE.NOT_AUTHORIZED, feedUrl);
+    assert.equal(calls, 0, `${feedUrl} must never be requested`);
+  }
+});
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    try { server.closeAllConnections?.(); } catch { /* ignore */ }
+    try { server.close(() => resolve()); } catch { resolve(); }
+  });
+}
+
+test('SSRF: a publisher-feed hostname resolving to loopback is blocked before any dial', async () => {
+  let hits = 0;
+  const server = http.createServer((req, res) => { hits += 1; res.end(feedXml([{ link: L1 }])); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const r = await fetchPublisherFeed(
+      { id: 'x', feedUrl: `http://rebind.example:${port}/feed.xml`, hosts: ['rebind.example'] },
+      { fetchImpl: fetch, dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }] },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, FEED_FAILURE.NOT_AUTHORIZED);
+    assert.match(r.reasonDetail ?? '', /ssrf_blocked_host/);
+    assert.equal(hits, 0, 'the loopback server must never receive a connection');
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('SSRF: a publisher-feed hostname resolving to a private address is blocked', async () => {
+  const r = await fetchPublisherFeed(
+    { id: 'x', feedUrl: 'http://internal.example/feed.xml', hosts: ['internal.example'] },
+    { fetchImpl: fetch, dnsLookup: async () => [{ address: '10.1.2.3', family: 4 }] },
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, FEED_FAILURE.NOT_AUTHORIZED);
+  assert.match(r.reasonDetail ?? '', /ssrf_blocked_host/);
+});
+
+test('SSRF: mixed public/private DNS answers are blocked (any non-public answer fails the host)', async () => {
+  const r = await fetchPublisherFeed(
+    { id: 'x', feedUrl: 'http://mixed.example/feed.xml', hosts: ['mixed.example'] },
+    { fetchImpl: fetch, dnsLookup: async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '192.168.1.10', family: 4 },
+    ] },
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, FEED_FAILURE.NOT_AUTHORIZED);
+  assert.match(r.reasonDetail ?? '', /ssrf_blocked_host/);
+});
+
+test('SSRF: DNS rebinding (public pre-check, loopback connect) is blocked at the pinned lookup', async () => {
+  let hits = 0;
+  const server = http.createServer((req, res) => { hits += 1; res.end(feedXml([{ link: L1 }])); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    let lookups = 0;
+    const r = await fetchPublisherFeed(
+      { id: 'x', feedUrl: `http://rebind.example:${port}/feed.xml`, hosts: ['rebind.example'] },
+      {
+        fetchImpl: fetch,
+        dnsLookup: async () => {
+          lookups += 1;
+          return lookups === 1
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : [{ address: '127.0.0.1', family: 4 }];
+        },
+      },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, FEED_FAILURE.NOT_AUTHORIZED);
+    assert.match(r.reasonDetail ?? '', /ssrf_blocked_host/);
+    assert.equal(hits, 0, 'the connect-time lookup must reject before dialling the rebound address');
+    assert.ok(lookups >= 2, `pre-check and pinned connect lookups must both run (saw ${lookups})`);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('SSRF: the existing publisher-feed policy still reports 3xx and never follows a redirect', async () => {
+  let calls = 0;
+  const impl = markTestTransport(async () => {
+    calls += 1;
+    return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/internal' } });
+  });
+  const r = await fetchPublisherFeed(FEED, { fetchImpl: impl });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, FEED_FAILURE.REDIRECT_NOT_FOLLOWED);
+  assert.equal(calls, 1, 'a redirect destination must not be requested');
+});
+
+test('publisher-feed response size cap rejects an oversized streamed body', async () => {
+  const big = feedXml([{ link: L1 }]) + 'x'.repeat(500);
+  const r = await fetchPublisherFeed(FEED, { fetchImpl: markTestTransport(async () => new Response(big, { status: 200 })), maxBytes: 100 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, FEED_FAILURE.TOO_LARGE);
+});
+
+test('publisher-feed timeout aborts an in-flight request and reports TIMEOUT', async () => {
+  const hang = markTestTransport((url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => {
+      const e = new Error('aborted');
+      e.name = 'AbortError';
+      reject(e);
+    });
+  }));
+  const r = await fetchPublisherFeed(FEED, { fetchImpl: hang, timeoutMs: 20 });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, FEED_FAILURE.TIMEOUT);
 });

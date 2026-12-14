@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Regression: the provider id and each candidate's publishedAt must reach
 // identity validation, so a trusted publication date can ground the year of a
@@ -71,10 +72,10 @@ async function run(providerId, publishedAt, claimsByUrl = CLAIMS) {
     storage, opportunityId, sourceProvider: new Provider(),
     llmRouter: new LLMRouter({ priority: ['pubctx-stub'], allowPaidProviders: false, registry }),
     policy: researchPolicy,
-    fetchImpl: async (url) => ({
+    fetchImpl: markTestTransport(async (url) => ({
       ok: true, status: 200, headers: { get: () => 'text/html' },
       text: async () => `<html><body>${marker(url)} independent report covering the product topic in some detail. ${claimsByUrl[url].map((c) => c.claim).join(' ')}</body></html>`
-    }),
+    })),
     detectContradiction: null
   });
   const out = {

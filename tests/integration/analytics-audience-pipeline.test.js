@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { YouTubeAnalyticsAdapter } from '../../src/analytics/youtube/YouTubeAnalyticsAdapter.js';
 import { runWindowCollection } from '../../src/analytics/windowCollection.js';
 import { generateRecommendations, buildRecommendations, loadEvidence, listRecommendations } from '../../src/analytics/recommendations.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Collection -> persistence -> recommendations, end to end, with the REAL adapter
 // (fake fetch returning API-shaped JSON: string elapsedVideoTimeRatio), a REAL
@@ -74,7 +75,7 @@ const ok = (body) => ({ ok: true, status: 200, json: async () => body, text: asy
 
 function makeAdapter(overrides = {}) {
   const log = { report: [], retention: [], traffic: [] };
-  const fetchImpl = async (url) => {
+  const fetchImpl = markTestTransport(async (url) => {
     if (String(url).startsWith('https://oauth2.googleapis.com/token')) return ok({ access_token: 'tok' });
     const q = new URL(url).searchParams;
     const dims = q.get('dimensions');
@@ -90,7 +91,7 @@ function makeAdapter(overrides = {}) {
       return overrides.traffic?.(n) ?? ok({ columnHeaders: TRAF_H, rows: TRAFFIC[n] });
     }
     throw new Error(`unexpected report ${dims}`);
-  };
+  });
   const adapter = new YouTubeAnalyticsAdapter({ fetchImpl, sleepImpl: async () => {}, credentialsProvider: () => ({ clientId: 'c', clientSecret: 's', refreshToken: 'r' }) });
   return { adapter, log };
 }

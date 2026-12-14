@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { YouTubeAnalyticsAdapter, parseApiNumber } from '../../src/analytics/youtube/YouTubeAnalyticsAdapter.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // API-shaped fixtures (NOT recorded live responses -- no credentials were
 // available). Shape per the YouTube Analytics API: dimension values for
@@ -31,11 +32,11 @@ const status = (code, text = '') => ({ ok: code >= 200 && code < 300, status: co
 
 function adapterFor(handler) {
   const calls = [];
-  const fetchImpl = async (url, init) => {
+  const fetchImpl = markTestTransport(async (url, init) => {
     if (String(url).startsWith('https://oauth2.googleapis.com/token')) return okJson({ access_token: 'tok' });
     calls.push({ url: new URL(url), init });
     return handler(calls.length, calls.at(-1));
-  };
+  });
   const adapter = new YouTubeAnalyticsAdapter({
     fetchImpl, sleepImpl: async () => {},
     credentialsProvider: () => ({ clientId: 'c', clientSecret: 's', refreshToken: 'r' })
@@ -262,7 +263,7 @@ for (const [name, method] of [['retention', 'collectRetentionCurve'], ['traffic'
     assert.equal(r.status, 'TRANSIENT_FAILURE');
     // missing credentials: no report request at all
     const calls = [];
-    const noCreds = new YouTubeAnalyticsAdapter({ fetchImpl: async (u) => { calls.push(u); return okJson({}); }, credentialsProvider: () => ({}), sleepImpl: async () => {} });
+    const noCreds = new YouTubeAnalyticsAdapter({ fetchImpl: markTestTransport(async (u) => { calls.push(u); return okJson({}); }), credentialsProvider: () => ({}), sleepImpl: async () => {} });
     r = await noCreds[method](ARGS);
     assert.equal(r.status, 'AUTH_FAILURE');
     assert.equal(calls.length, 0);

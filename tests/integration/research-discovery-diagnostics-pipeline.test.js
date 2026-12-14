@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Regression: a Research run whose discovery yields ZERO candidates must leave a
 // durable, sanitized record of WHY (provider failure vs genuinely empty vs thrown),
@@ -57,8 +58,8 @@ function routerWith(behaviour) {
   router.state = state;
   return router;
 }
-const noNetwork = async () => { throw new Error('test must not touch the network'); };
-const pageFetch = async () => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>An independent report covering the product topic in some detail. MARKER</body></html>' });
+const noNetwork = markTestTransport(async () => { throw new Error('test must not touch the network'); });
+const pageFetch = markTestTransport(async () => ({ ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>An independent report covering the product topic in some detail. MARKER</body></html>' }));
 const run = (storage, oppId, provider, llm = routerWith(() => ok('[]')), extra = {}) =>
   runResearchProject({ storage, opportunityId: oppId, sourceProvider: provider, llmRouter: llm, policy: researchPolicy, fetchImpl: noNetwork, ...extra });
 

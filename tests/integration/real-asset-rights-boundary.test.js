@@ -8,6 +8,7 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { PixabayAssetSourceProvider } from '../../src/providers/asset/PixabayAssetSourceProvider.js';
 import { runAssetProvisioning } from '../../src/asset-provisioning/pipeline.js';
 import { runRightsVerification } from '../../src/rights-verification/pipeline.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Boundary under test: REAL PixabayAssetSourceProvider (acquisition,
 // download, checksum, provenance shape) -> REAL runAssetProvisioning
@@ -76,7 +77,7 @@ function pixabayFetch() {
     }
     return { ok: true, arrayBuffer: async () => PNG_BYTES.buffer.slice(PNG_BYTES.byteOffset, PNG_BYTES.byteOffset + PNG_BYTES.length) };
   };
-  return { impl, calls };
+  return { impl: markTestTransport(impl), calls };
 }
 
 async function provision(ctx) {

@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Convergence safety pipeline tests. Local + deterministic: temp SQLite DB,
 // stub source provider, stub LLM router, injected fetch. No network, no real API.
@@ -43,10 +44,10 @@ class UrlListProvider extends ResearchSourceProvider {
 const marker = (url) => `MARK_${url.replace(/\W/g, '_')}`;
 // `bodies[url]` is the source wording the claims are extracted from.
 function fakeFetch(bodies) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200, headers: { get: () => 'text/html' },
     text: async () => `<html><body><p>${marker(url)} independent report covering the final in some detail.</p><p>${bodies[url] ?? ''}</p></body></html>`
-  });
+  }));
 }
 function routerFor(claimsByUrl) {
   const registry = {

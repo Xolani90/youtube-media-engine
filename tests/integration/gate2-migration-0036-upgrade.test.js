@@ -21,7 +21,7 @@ import { createGate2Fixture, uuid, nowISO } from '../helpers/gate2-rule-fixture.
  */
 
 const MIGRATION_0036 = '0036_gate2_evaluation_records_and_dispositions.sql';
-const MIGRATION_0038 = '0038_publication_snapshots_and_attempt_history.sql';
+const MIGRATION_0038 = '0044_p1_lifecycle_guards.sql'; // latest migration (update deliberately when one is added)
 const ids = (s) => s.all('SELECT id FROM schema_migrations ORDER BY id').map((r) => r.id);
 const stateOf = (fx) => fx.storage.get('SELECT state FROM content_versions WHERE id = ?', [fx.contentVersionId]).state;
 

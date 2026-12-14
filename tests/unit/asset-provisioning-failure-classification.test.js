@@ -8,6 +8,7 @@ import { SqliteStorageDriver } from '../../src/storage/SqliteStorageDriver.js';
 import { runAssetProvisioning } from '../../src/asset-provisioning/pipeline.js';
 import { AssetProvenanceRepository } from '../../src/state/AssetProvenance.js';
 import { AssetSourceProvider } from '../../src/providers/asset/AssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `asset-provisioning-${Date.now()}-${Math.random()}.db`);
@@ -216,7 +217,7 @@ test('end to end with the real PixabayAssetSourceProvider (mocked fetch): HTTP 4
   for (const status of [400, 401]) {
     const { storage, dbPath, contentBriefId, contentVersionId } = await setup();
     const provider = new PixabayAssetSourceProvider({
-      fetchImpl: async () => ({ ok: false, status, text: async () => `[ERROR ${status}] key=${SECRET}`, json: async () => ({}) }),
+      fetchImpl: markTestTransport(async () => ({ ok: false, status, text: async () => `[ERROR ${status}] key=${SECRET}`, json: async () => ({}) })),
       apiKeyProvider: () => SECRET
     });
     const r = await runAssetProvisioning({ storage, contentBriefId, provider });
@@ -231,7 +232,7 @@ test('end to end with the real PixabayAssetSourceProvider (mocked fetch): HTTP 4
 
 test('end to end with the real PixabayAssetSourceProvider (mocked fetch): zero hits is EMPTY_RESULT and still consumes budget as before', async () => {
   const { storage, dbPath, contentBriefId } = await setup();
-  const provider = new PixabayAssetSourceProvider({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ total: 0, hits: [] }) }), apiKeyProvider: () => SECRET });
+  const provider = new PixabayAssetSourceProvider({ fetchImpl: markTestTransport(async () => ({ ok: true, status: 200, json: async () => ({ total: 0, hits: [] }) })), apiKeyProvider: () => SECRET });
   const r = await runAssetProvisioning({ storage, contentBriefId, provider });
   assert.equal(r.failureKind, 'EMPTY_RESULT');
   assert.equal(r.providerFailure.hitCount, 0);
@@ -247,9 +248,9 @@ test('end to end with the real PixabayAssetSourceProvider (mocked fetch): a vali
   const provider = new PixabayAssetSourceProvider({
     downloadDir,
     apiKeyProvider: () => SECRET,
-    fetchImpl: async (url) => url.startsWith('https://pixabay.com/api/')
+    fetchImpl: markTestTransport(async (url) => url.startsWith('https://pixabay.com/api/')
       ? { ok: true, status: 200, json: async () => ({ total: 1, hits: [hit] }) }
-      : { ok: true, status: 200, arrayBuffer: async () => Uint8Array.from(Buffer.from('jpeg-bytes')).buffer }
+      : { ok: true, status: 200, arrayBuffer: async () => Uint8Array.from(Buffer.from('jpeg-bytes')).buffer })
   });
   const r = await runAssetProvisioning({ storage, contentBriefId, provider });
   assert.equal(r.outcome, 'PROVISIONED');

@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { YouTubeAdapter } from '../../src/publication/youtube/YouTubeAdapter.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 function fakeCredentials() {
   return { clientId: 'client', clientSecret: 'secret', refreshToken: 'refresh' };
@@ -32,14 +33,32 @@ function baseRequest(overrides = {}) {
 
 /** Builds a fetch mock that dispatches by URL substring, in call order for a given URL. */
 function makeFetchMock(responders) {
-  return async (url, init) => {
+  return markTestTransport(async (url, init) => {
     for (const [match, respond] of responders) {
       if (url.toString().includes(match)) {
         return respond(url, init);
       }
     }
     throw new Error(`Unmocked fetch call: ${url}`);
-  };
+  });
+}
+
+/** Listen on 443 with retry: sibling test files bind 443 in parallel child
+ * processes during gate runs; transient EADDRINUSE must not flake. */
+async function listen443(server) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(443, '127.0.0.1', resolve);
+      });
+      return;
+    } catch (err) {
+      if (err?.code !== 'EADDRINUSE') throw err;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw new Error('port 443 unavailable after retries (parallel test collision)');
 }
 
 function jsonResponse(status, body, headers = {}) {
@@ -814,6 +833,242 @@ test('durability ordering: the session is handed to saveProviderState BEFORE the
   assert.deepEqual(putsAtSave, [{ state: { sessionUrl: SESSION_A }, putsSoFar: 0 }]);
 
   fs.rmSync(request.mediaFilePath, { force: true });
+});
+
+test('unsafe restored session URL: a private/metadata sessionUrl in provider state is refused before any fetch', async () => {
+  const request = baseRequest();
+  const h = resumableHarness({ sessions: {} });
+  const context = {
+    providerState: { sessionUrl: 'http://169.254.169.254/latest/meta-data/' },
+    saveProviderState: () => {},
+  };
+
+  const result = await h.adapter.publish(request, context);
+
+  assert.equal(result.status, PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE);
+  assert.equal(h.puts.length, 0, 'no PUT may reach an unsafe session URL');
+
+  fs.rmSync(request.mediaFilePath, { force: true });
+});
+
+test('R-1/R-2: status query and chunk PUT use manual redirects over the pinned transport; non-308 3xx is explicit, never followed', async () => {
+  const calls = [];
+  const fetchImpl = markTestTransport(async (url, init) => {
+    calls.push({ url: String(url), init });
+    return {
+      ok: false, status: 302,
+      headers: { get: (h) => (h.toLowerCase() === 'location' ? 'http://127.0.0.1:9/secret' : null) },
+      json: async () => ({}),
+    };
+  });
+  const adapter = new YouTubeAdapter({ fetchImpl, credentialsProvider: fakeCredentials });
+
+  await assert.rejects(
+    () => adapter._queryUploadStatus({ accessToken: 'tok', sessionUrl: 'https://upload.example.com/session/x', fileSize: 10 }),
+    /rejected_302/,
+  );
+  assert.equal(calls.length, 1, 'status query must not follow the redirect');
+
+  const request = baseRequest();
+  calls.length = 0;
+  await assert.rejects(
+    () => adapter._uploadResumable({
+      accessToken: 'tok',
+      sessionUrl: 'https://upload.example.com/session/x',
+      filePath: request.mediaFilePath,
+      fileSize: fs.statSync(request.mediaFilePath).size,
+      startOffset: 0,
+      saveProviderState: () => {},
+    }),
+    /upload_rejected_302/,
+  );
+  assert.equal(calls.length, 1, 'chunk PUT must not follow the redirect');
+  assert.equal(calls[0].init.redirect, 'manual');
+  assert.equal(calls[0].init.method, 'PUT');
+
+  fs.rmSync(request.mediaFilePath, { force: true });
+});
+
+test('R-1: token refresh uses manual redirects; a 307 carrying the client secret is refused, never followed', async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const calls = [];
+    const fetchImpl = markTestTransport(async (url, init) => {
+      calls.push({ url: String(url), init });
+      return {
+        ok: false, status,
+        headers: { get: () => 'http://127.0.0.1:9/secret' },
+        json: async () => ({}),
+      };
+    });
+    const adapter = new YouTubeAdapter({ fetchImpl, credentialsProvider: fakeCredentials });
+
+    await assert.rejects(() => adapter._getAccessToken(), new RegExp(`token_refresh_failed_${status}`));
+    assert.equal(calls.length, 1, `HTTP ${status}: exactly one token request, never a follow`);
+    assert.equal(calls[0].init.redirect, 'manual', `HTTP ${status}: redirect handling must be manual`);
+    assert.match(calls[0].url, /oauth2\.googleapis\.com\/token/);
+  }
+});
+
+test('R-1: resumable initiate uses manual redirects; a 302 is an explicit rejection, never followed or retried as a redirect', async () => {
+  const calls = [];
+  const fetchImpl = markTestTransport(async (url, init) => {
+    calls.push({ url: String(url), init });
+    return {
+      ok: false, status: 302,
+      headers: { get: () => 'http://127.0.0.1:9/secret' },
+      json: async () => ({}),
+    };
+  });
+  const adapter = new YouTubeAdapter({ fetchImpl, credentialsProvider: fakeCredentials });
+
+  await assert.rejects(
+    () => adapter._initiateResumableUpload({ accessToken: 'tok', metadata: {}, contentLength: 10 }),
+    /initiate_upload_rejected_302/,
+  );
+  assert.equal(calls.length, 1, 'exactly one initiate request, never a follow');
+  assert.equal(calls[0].init.redirect, 'manual');
+  assert.equal(calls[0].init.method, 'POST');
+});
+
+test('R-1: thumbnail upload uses manual redirects; every 3xx is an explicit failure, never followed', async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const request = baseRequest();
+    const thumbInits = [];
+    const fetchImpl = makeFetchMock([
+      ['oauth2.googleapis.com/token', () => jsonResponse(200, { access_token: 'tok' })],
+      ['thumbnails/set', (url, init) => {
+        thumbInits.push(init);
+        return {
+          ok: false, status,
+          headers: { get: () => 'http://127.0.0.1:9/secret' },
+          json: async () => ({}),
+        };
+      }],
+    ]);
+    const adapter = new YouTubeAdapter({ fetchImpl, credentialsProvider: fakeCredentials });
+
+    const result = await adapter.publishThumbnail({ videoId: 'VID1', thumbnailFilePath: request.mediaFilePath });
+
+    assert.equal(result.status, PUBLICATION_RESULT_STATUS.EXPLICIT_FAILURE, `HTTP ${status}`);
+    assert.match(result.errorClass, new RegExp(`thumbnail_upload_rejected_${status}`), `HTTP ${status}`);
+    assert.equal(thumbInits.length, 1, `HTTP ${status}: exactly one thumbnail request, never a follow`);
+    assert.equal(thumbInits[0].redirect, 'manual', `HTTP ${status}: redirect handling must be manual`);
+    fs.rmSync(request.mediaFilePath, { force: true });
+  }
+});
+
+test('R-1 real socket: status-query and chunk-PUT redirects over the pinned transport are never followed; protocol 308 still works', async () => {
+  const https = (await import('node:https')).default;
+  const http2 = (await import('node:http')).default;
+  const { SESSION_TLS_KEY, SESSION_TLS_CERT } = await import('../helpers/sessionTlsFixture.js');
+  const { createPinnedTransport } = await import('../../src/network/ssrfGuard.js');
+
+  let secretHits = 0;
+  const secretServer = http2.createServer((req, res) => { secretHits++; res.end('secret'); });
+  await new Promise((resolve) => secretServer.listen(0, '127.0.0.1', resolve));
+  const secretPort = secretServer.address().port;
+
+  const puts = [];
+  // One server for the whole file_scope test: sequential 443 rebinds race
+  // (ECONNRESET on first connect after a prior close on this host), so all
+  // status phases share this single listener.
+  let mode = 302;
+  const sessionServer = https.createServer({ key: SESSION_TLS_KEY, cert: SESSION_TLS_CERT }, (req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      puts.push({ url: req.url, method: req.method, range: req.headers['content-range'], bodyLen: body.length, auth: req.headers.authorization ?? null });
+      if (mode === 'status308') {
+        res.writeHead(308, { Range: 'bytes=0-4' });
+        res.end();
+        return;
+      }
+      if (mode !== 'protocol308') {
+        res.writeHead(mode, { Location: `http://127.0.0.1:${secretPort}/secret` });
+        res.end();
+        return;
+      }
+      // protocol308: first PUT -> 308 Range bytes=0-4/9? file is 10 bytes; second -> 200
+      if (puts.length === 1) {
+        res.writeHead(308, { Range: 'bytes=0-4' });
+        res.end();
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'VID1' }));
+      }
+    });
+  });
+  await listen443(sessionServer);
+  try {
+    const pinnedTestTransport = createPinnedTransport({
+      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      allowPrivateHosts: true,
+      ca: SESSION_TLS_CERT,
+    });
+    const adapter = new YouTubeAdapter({ fetchImpl: pinnedTestTransport, credentialsProvider: fakeCredentials });
+    const sessionUrl = 'https://upload.youtube.com/session/x';
+
+    await assert.rejects(
+      () => adapter._queryUploadStatus({ accessToken: 'tok', sessionUrl, fileSize: 10 }),
+      /rejected_302/,
+    );
+    assert.equal(puts.length, 1, 'status query sent exactly once, never followed');
+
+    const request = baseRequest();
+    const fileSize = fs.statSync(request.mediaFilePath).size;
+    await assert.rejects(
+      () => adapter._uploadResumable({
+        accessToken: 'tok', sessionUrl, filePath: request.mediaFilePath, fileSize, startOffset: 0, saveProviderState: () => {},
+      }),
+      /upload_rejected_302/,
+    );
+    assert.equal(puts.length, 2, 'chunk PUT sent exactly once, never followed');
+
+    // Remaining statuses: status-query and chunk PUT both explicit, never followed.
+    for (const status of [301, 303, 307]) {
+      mode = status;
+      const before = puts.length;
+      await assert.rejects(
+        () => adapter._queryUploadStatus({ accessToken: 'tok', sessionUrl, fileSize: 10 }),
+        new RegExp(`rejected_${status}`),
+        `status query HTTP ${status}`,
+      );
+      assert.equal(puts.length, before + 1, `status query HTTP ${status}: exactly one PUT`);
+      await assert.rejects(
+        () => adapter._uploadResumable({
+          accessToken: 'tok', sessionUrl, filePath: request.mediaFilePath, fileSize, startOffset: 0, saveProviderState: () => {},
+        }),
+        new RegExp(`upload_rejected_${status}`),
+        `chunk PUT HTTP ${status}`,
+      );
+      assert.equal(puts.length, before + 2, `chunk PUT HTTP ${status}: exactly one PUT`);
+    }
+
+    // Protocol 308 on the STATUS query returns the committed offset (not a redirect).
+    mode = 'status308';
+    const statusResult = await adapter._queryUploadStatus({ accessToken: 'tok', sessionUrl, fileSize: 10 });
+    assert.deepEqual(
+      { expired: statusResult.expired, completed: statusResult.completed, offset: statusResult.offset },
+      { expired: false, completed: false, offset: 5 },
+    );
+
+    mode = 'protocol308';
+    puts.length = 0;
+    const json = await adapter._uploadResumable({
+      accessToken: 'tok', sessionUrl, filePath: request.mediaFilePath, fileSize, startOffset: 0, saveProviderState: () => {},
+    });
+    assert.equal(json.id, 'VID1', 'protocol 308 resume completes over the real socket');
+    assert.equal(puts.length, 2, '308 advance then final PUT');
+    assert.equal(secretHits, 0, 'redirect target must receive zero requests in all modes');
+
+    fs.rmSync(request.mediaFilePath, { force: true });
+  } finally {
+    sessionServer.closeAllConnections?.();
+    secretServer.closeAllConnections?.();
+    await new Promise((resolve) => sessionServer.close(resolve));
+    await new Promise((resolve) => secretServer.close(resolve));
+  }
 });
 
 test('durability failure: if persisting the new session fails, NO media byte is sent and the result is AMBIGUOUS', async () => {

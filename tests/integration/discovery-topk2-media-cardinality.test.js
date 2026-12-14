@@ -24,6 +24,7 @@ import { selectMediaArtifactForRetention } from '../../scripts/lib/retainProofAr
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
 import briefPolicy from '../../config/brief_policy.json' with { type: 'json' };
 import scriptPolicy from '../../config/script_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 process.env.MULTI_SCENE_VISUALS = 'off';
 // WP0: finish, QC and motion are orthogonal to what this suite verifies (cardinality, checksums) and are
@@ -122,10 +123,10 @@ class PerOpportunityResearchSource extends ResearchSourceProvider {
   }
 }
 
-const fakeFetch = async (url) => {
+const fakeFetch = markTestTransport(async (url) => {
   const f = Object.values(FIXTURES).find((x) => String(url).startsWith(x.url));
   return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => `<html><body>${f ? f.claim : 'unrelated'}</body></html>` };
-};
+});
 
 class RecordingYouTube extends PublicationProvider {
   constructor() { super(); this.calls = []; }

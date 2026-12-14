@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fetchPublisherFeed, readBoundedText } from '../../src/publisherFeeds/feedClient.js';
 import { FEED_FAILURE, MAX_FEED_BYTES } from '../../src/publisherFeeds/constants.js';
 import { feedXml } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const FEED = { id: 'openai-news', feedUrl: 'https://openai.com/news/rss.xml', hosts: ['openai.com'] };
 const enc = new TextEncoder();
@@ -19,7 +20,7 @@ function streamed(chunks, { headers = {}, status = 200, hang = false } = {}) {
     },
     cancel() { st.cancelled = true; }
   }, { highWaterMark: 0 });
-  const impl = async () => { st.calls += 1; return new Response(body, { status, headers }); };
+  const impl = markTestTransport(async () => { st.calls += 1; return new Response(body, { status, headers }); });
   impl.st = st;
   return impl;
 }
@@ -92,7 +93,7 @@ test('headers arrive in time but the body is slow (trickle): total time is bound
   const bytes = enc.encode(GOOD);
   let i = 0;
   const body = new ReadableStream({ async pull(c) { await new Promise((r) => setTimeout(r, 30)); if (i < bytes.length) c.enqueue(bytes.slice(i, i += 5)); else c.close(); } });
-  const r = await fetchPublisherFeed(FEED, { fetchImpl: async () => new Response(body, { status: 200 }), timeoutMs: 100 });
+  const r = await fetchPublisherFeed(FEED, { fetchImpl: markTestTransport(async () => new Response(body, { status: 200 })), timeoutMs: 100 });
   assert.equal(r.reason, FEED_FAILURE.TIMEOUT);
 });
 
@@ -115,7 +116,7 @@ test('invalid UTF-8 (bad byte, or a truncated multibyte sequence at the end) is 
 
 test('a response with no readable body stream is an error; res.text() is never used as a fallback', async () => {
   let textCalled = false;
-  const fake = async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => { textCalled = true; return GOOD; } });
+  const fake = markTestTransport(async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => { textCalled = true; return GOOD; } }));
   const r = await fetchPublisherFeed(FEED, { fetchImpl: fake });
   assert.equal(r.ok, false);
   assert.equal(r.reason, FEED_FAILURE.NETWORK_ERROR);
@@ -133,7 +134,7 @@ test('non-2xx and redirect responses never read the body (cancelled instead)', a
 
 test('request identity is unchanged: one plain fetch(url, {signal, redirect:"manual"}), no headers, no other client', async () => {
   const seen = [];
-  const impl = async (url, init) => { seen.push({ url, keys: Object.keys(init).sort() }); return new Response(GOOD, { status: 200 }); };
+  const impl = markTestTransport(async (url, init) => { seen.push({ url, keys: Object.keys(init).sort() }); return new Response(GOOD, { status: 200 }); });
   const r = await fetchPublisherFeed(FEED, { fetchImpl: impl });
   assert.equal(r.ok, true);
   assert.deepEqual(seen, [{ url: 'https://openai.com/news/rss.xml', keys: ['redirect', 'signal'] }]);

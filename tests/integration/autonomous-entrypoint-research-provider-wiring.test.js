@@ -122,7 +122,7 @@ test('autonomous entrypoint supplies a default Tavily-primary/DuckDuckGo-fallbac
   }
 });
 
-test('autonomous entrypoint supplies a default GoogleNewsRssSearchProvider (R0) to the research stage when TAVILY_API_KEY is not configured and none is injected', async () => {
+test('autonomous entrypoint supplies a default GoogleNewsRssSearchProvider (R0, wrapper resolution on) with GDELT fallback to the research stage when TAVILY_API_KEY is not configured and none is injected', async () => {
   const { dir, dbPath } = tempDbPath();
   const storage = new SqliteStorageDriver({ dbPath });
   const capturedProviders = [];
@@ -138,10 +138,13 @@ test('autonomous entrypoint supplies a default GoogleNewsRssSearchProvider (R0) 
     );
 
     assert.equal(capturedProviders.length, 1);
-    assert.ok(capturedProviders[0] instanceof GoogleNewsRssSearchProvider);
-    // GDELT is no longer the no-key default; it stays explicitly selectable only.
-    assert.ok(!(capturedProviders[0] instanceof GdeltSearchProvider));
-    assert.ok(!(capturedProviders[0] instanceof FallbackResearchSourceProvider));
+    // No-key chain: Google News (wrapper resolution enabled) primary with
+    // the keyless GDELT provider behind it, per-candidate stamping on.
+    assert.ok(capturedProviders[0] instanceof FallbackResearchSourceProvider);
+    assert.ok(capturedProviders[0]._primary instanceof GoogleNewsRssSearchProvider);
+    assert.equal(capturedProviders[0]._primary._resolveWrapperUrls, true);
+    assert.ok(capturedProviders[0]._fallback instanceof GdeltSearchProvider);
+    assert.equal(capturedProviders[0]._stampProviderId, true);
   } finally {
     if (previousKey === undefined) delete process.env.TAVILY_API_KEY;
     else process.env.TAVILY_API_KEY = previousKey;

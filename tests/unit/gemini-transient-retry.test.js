@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
 import { createVirtualClock } from '../helpers/virtualClock.js';
 import { resetProviderHealth } from '../../src/providers/llm/providerHealth.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 beforeEach(() => resetProviderHealth());
 
@@ -20,12 +21,12 @@ const err = (status, headers) => jsonResponse(status, { error: { code: status, m
 function make(responses) {
   const sleeps = [];
   let calls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     const r = responses[Math.min(calls, responses.length - 1)];
     calls++;
     if (r instanceof Error) throw r;
     return r;
-  };
+  });
   // Retry delays are recorded via sleepImpl; pacing waits go through their own
   // seam on a virtual clock, so `sleeps` still holds ONLY retry delays.
   const clock = createVirtualClock();

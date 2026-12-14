@@ -10,13 +10,14 @@ import { annotateBlockedSources } from '../../src/publisherFeeds/annotate.js';
 import { findAuthorizedFeed, loadPublisherFeedConfig } from '../../src/publisherFeeds/feedClient.js';
 import { parseFeed } from '../../src/discovery/rssParser.js';
 import { freshMigratedStorage, removeDb, seedProject, seedSource, feedXml } from '../helpers/publisherFeedsFixture.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const URL1 = 'https://openai.com/index/gpt-6-for-everyone';
 const VALID_FEED = feedXml([{ link: URL1, title: 'GPT-6' }]);
 
 function harness(xml = VALID_FEED) {
   const h = { calls: 0, lines: [] };
-  h.fetchImpl = async () => { h.calls += 1; return new Response(xml, { status: 200 }); };
+  h.fetchImpl = markTestTransport(async () => { h.calls += 1; return new Response(xml, { status: 200 }); });
   h.out = (l) => h.lines.push(l);
   h.text = () => h.lines.join('\n');
   return h;

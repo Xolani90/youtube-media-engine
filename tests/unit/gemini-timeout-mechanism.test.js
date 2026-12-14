@@ -2,6 +2,7 @@ import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 import { LLMRouter } from '../../src/providers/llm/router.js';
 import { extractClaims, ExtractionFailureError, EXTRACTION_PARSE_OUTCOME } from '../../src/research/claims.js';
 import {
@@ -37,7 +38,7 @@ function makeProvider(fetchImpl) {
 
 // fetchImpl that proves the request is in flight on the server BEFORE firing the adapter's armed timer.
 function inFlightTimeoutFetch(srv, signals = []) {
-  return async (_u, init) => {
+  return markTestTransport(async (_u, init) => {
     signals.push(init.signal);
     const seen = srv.nextRequest();
     const inFlight = fetch(`${srv.base}/v1beta/models/m:generateContent`, init);
@@ -49,7 +50,7 @@ function inFlightTimeoutFetch(srv, signals = []) {
     mock.timers.tick(1);
     assert.equal(init.signal.aborted, true, 'the adapter\'s own armed timer fired and aborted the in-flight request');
     return inFlight;
-  };
+  });
 }
 
 async function realTimeoutRun(srv) {
@@ -119,10 +120,10 @@ describe('caller cancellation is distinct from the adapter timeout', () => {
   test('A: complete() has no caller-signal parameter; an already-aborted signal is ignored and a mocked success completes', async () => {
     const seen = [];
     const callerController = new AbortController(); callerController.abort();
-    const provider = makeProvider(async (_u, init) => {
+    const provider = makeProvider(markTestTransport(async (_u, init) => {
       seen.push(init.signal);
       return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }) };
-    });
+    }));
     const out = await provider.complete({ prompt: 'p', signal: callerController.signal });
     assert.equal(out.text, 'ok');
     assert.equal(seen.length, 1);
@@ -134,13 +135,13 @@ describe('caller cancellation is distinct from the adapter timeout', () => {
   // This does NOT prove or imply a caller-signal API: complete() accepts none (see test A).
   async function cancelledByCaller(srv, abortWith) {
     let calls = 0;
-    const provider = makeProvider(async (_u, init) => {
+    const provider = makeProvider(markTestTransport(async (_u, init) => {
       calls += 1;
       const callerController = new AbortController();
       const seen = srv.nextRequest();
       const p = fetch(`${srv.base}/x`, { ...init, signal: callerController.signal }); p.catch(() => {});
       await seen; abortWith(callerController); return p;
-    });
+    }));
     const error = await provider.complete({ prompt: 'p' }).then(() => null, (e) => e);
     return { error, calls };
   }

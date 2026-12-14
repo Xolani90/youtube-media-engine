@@ -12,6 +12,7 @@ import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvide
 import { runResearchProject } from '../../src/research/pipeline.js';
 import { deriveClaimIdentity } from '../../src/research/claimIdentity.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 
 function freshStorage() {
@@ -44,10 +45,10 @@ class UrlListProvider extends ResearchSourceProvider {
 const marker = (url) => `MARK_${url.replace(/\W/g, '_')}`;
 // `bodies[url]` is the source wording the claims are extracted from.
 function fakeFetch(bodies) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200, headers: { get: () => 'text/html' },
     text: async () => `<html><body><p>${marker(url)} independent report covering the final in some detail.</p><p>${bodies[url] ?? ''}</p></body></html>`
-  });
+  }));
 }
 function routerFor(claimsByUrl) {
   const registry = {

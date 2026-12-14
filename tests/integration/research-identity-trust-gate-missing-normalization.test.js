@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Gate 6. Missing normalization must fail closed at the identity index.
 //
@@ -81,10 +82,10 @@ async function childMain() {
     storage, opportunityId: oppId, sourceProvider: new UrlListProvider(),
     llmRouter: new LLMRouter({ priority: ['gate-stub'], allowPaidProviders: false, registry }),
     policy: researchPolicy,
-    fetchImpl: async (url) => ({
+    fetchImpl: markTestTransport(async (url) => ({
       ok: true, status: 200, headers: { get: () => 'text/html' },
       text: async () => `<html><body><p>${marker(url)} independent report covering the final in some detail.</p><p>${bodies[url] ?? ''}</p></body></html>`
-    }),
+    })),
     detectContradiction: null
   });
   const out = {

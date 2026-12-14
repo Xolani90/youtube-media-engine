@@ -6,6 +6,7 @@ import path from 'node:path';
 import { buildHitScreen, resolveCandidateGateEnabled, parseTags, mentionsChildrenAffirmatively } from '../../src/asset-provisioning/candidateGate.js';
 import { planScenes } from '../../src/asset-provisioning/scenePlan.js';
 import { PixabayAssetSourceProvider } from '../../src/providers/asset/PixabayAssetSourceProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 const NARRATION = 'In person workshops are being established to provide direct guidance for small firms.';
 
@@ -60,9 +61,9 @@ function fakeFetch(hits) {
     downloads++;
     return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(`bytes-${url}`) };
   };
-  return { impl, downloads: () => downloads };
+  return { impl: markTestTransport(impl), downloads: () => downloads };
 }
-const hit = (id, tags, extra = {}) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn/${id}.jpg`, ...extra });
+const hit = (id, tags, extra = {}) => ({ id, tags, pageURL: `https://pixabay.com/p/${id}`, user: 'u', largeImageURL: `https://cdn.pixabay.com/${id}.jpg`, ...extra });
 
 test('provider: with a screen it skips rejected hits and downloads exactly one; evidence lands in provenance notes', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-'));
@@ -278,9 +279,9 @@ test('provider: child-rejected first hit is skipped; only the fallback is downlo
     urls.push(String(url));
     return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(`bytes-${url}`) };
   };
-  const p = new PixabayAssetSourceProvider({ fetchImpl: impl, apiKeyProvider: () => 'k', downloadDir: dir });
+  const p = new PixabayAssetSourceProvider({ fetchImpl: markTestTransport(impl), apiKeyProvider: () => 'k', downloadDir: dir });
   const r = await p.acquireVisualAsset({ query: 'ai training laptop', assetTypes: ['image'], screenHit: buildHitScreen({ sceneText: AI_TRAINING, query: 'ai training laptop' }) });
-  assert.deepEqual(urls, ['https://cdn/2.jpg']);
+  assert.deepEqual(urls, ['https://cdn.pixabay.com/2.jpg']);
   assert.match(r.provenanceNotes, /pixabayId=2/);
   assert.match(r.provenanceNotes, /screenRejected=1:child_subject_tag:baby(\||$|;|\s)/);
   assert.equal(r.verificationStatus, 'UNVERIFIED');

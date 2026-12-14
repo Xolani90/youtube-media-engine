@@ -21,6 +21,7 @@ import { EVIDENCE_DECISION, classifyEvidence, validateCompletionEvidence } from 
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
 import briefPolicy from '../../config/brief_policy.json' with { type: 'json' };
 import scriptPolicy from '../../config/script_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // These rehearsals pin the stage chain's one-provider-call-per-item contract. Multi-scene visuals
 // (default on) are covered by tests/integration/multi-scene-default-e2e.test.js, so pin the single-asset path here.
@@ -105,11 +106,11 @@ class SingleSourceProvider extends ResearchSourceProvider {
   async discoverCandidates() { return { candidates: [{ url: SOURCE_URL, title: 't', snippet: 's' }] }; }
 }
 
-const fakeFetch = async () => ({
+const fakeFetch = markTestTransport(async () => ({
   ok: true, status: 200,
   headers: { get: () => 'text/html' },
   text: async () => '<html><body>Acme reported one billion dollars in Q3 revenue.</body></html>'
-});
+}));
 
 class MockYouTube extends PublicationProvider {
   constructor() { super(); this.calls = []; }

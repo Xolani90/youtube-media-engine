@@ -83,7 +83,7 @@ test('full pipeline: RSS -> dedup -> eligibility -> proposition -> scoring -> ri
   const runs = new SystemRunRecorder(storage);
   const { id: runId } = runs.start({ mode: 'SIMULATION' });
 
-  const source = new RssSource({ feedUrls: [`http://127.0.0.1:${port}/feed`] });
+  const source = new RssSource({ feedUrls: [`http://127.0.0.1:${port}/feed`], allowPrivateHosts: true });
   const { candidates, failures } = await source.fetchCandidates();
   assert.equal(failures.length, 0);
   const observations = candidates.map((c) => source.normalize(c));

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { analyzeMediaQa, defaultRunner, parseAnalysisOutput, silentSecondsWithinAudio, eventSecondsWithinVideo, writeQaReportArtifact, verifyQaReportBinding, resolveMediaQaEnabled, QA_STATUS, QA_SEVERITY, QA_THRESHOLDS, singleColourRatio, checkBitratePlausibility, parseDecimalRational, durationToTicks, windowIndexExact, verifySingleColourEvidence } from '../../src/media/qaWorker.js';
+import { analyzeMediaQa, defaultRunner, parseAnalysisOutput, silentSecondsWithinAudio, eventSecondsWithinVideo, writeQaReportArtifact, verifyQaReportBinding, resolveMediaQaEnabled, QA_STATUS, QA_SEVERITY, QA_THRESHOLDS, singleColourRatio, checkBitratePlausibility, parseDecimalRational, durationToTicks, windowIndexExact, verifySingleColourEvidence, validateDurationTsValue } from '../../src/media/qaWorker.js';
 import { renderMotionClip, planMotion } from '../../src/media/motion.js';
 
 // Real FFmpeg/FFprobe, real worker. Synthetic media is deterministic; every generated file is removed.
@@ -97,9 +97,144 @@ const detectorRunner = (analysisStderr, probeEdit = (p) => p) => (cmd, args, o) 
   const r = defaultRunner(cmd, args, o);
   return args.includes('-print_format') ? { ...r, stdout: JSON.stringify(probeEdit(JSON.parse(r.stdout))) } : r;
 };
+const durationProbeRunner = (durationOutput, countCalls = []) =>
+  (cmd, args, options) => {
+    if (
+      args.includes('-show_entries') &&
+      args.includes('stream=duration_ts')
+    ) {
+      return {
+        status: 0,
+        signal: null,
+        stdout: durationOutput,
+        stderr: '',
+        error: null
+      };
+    }
+
+    if (args.includes('-count_frames')) {
+      countCalls.push(args);
+    }
+
+    return defaultRunner(cmd, args, options);
+  };
 const blackLog = (d) => `[blackdetect @ 0x1] black_start:0 black_end:${d} black_duration:${d}\n`;
 const freezeLog = (d) => `lavfi.freezedetect.freeze_start: 0\nlavfi.freezedetect.freeze_duration: ${d}\nlavfi.freezedetect.freeze_end: ${d}\n`;
 
+test('duration_ts validator preserves large integer strings exactly', () => {
+  const result = validateDurationTsValue('9007199254740993');
+
+  assert.equal(result.valid, true);
+  assert.equal(result.bigInt, 9007199254740993n);
+});
+
+test('duration_ts validator rejects malformed, missing and unsafe values', () => {
+  const invalid = [
+    null, undefined, '', 'N/A', ' 123 ', '0', '-1',
+    '12.5', '1e6', 'abc',
+    0, -1, 1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    NaN, Infinity, {}
+  ];
+
+  for (const value of invalid) {
+    assert.equal(
+      validateDurationTsValue(value).valid,
+      false,
+      `Unexpectedly accepted ${String(value)}`
+    );
+  }
+});
+
+test('duration_ts validator accepts positive integer strings', () => {
+  for (const value of ['1', '25600', '9007199254740993']) {
+    assert.equal(validateDurationTsValue(value).valid, true, value);
+  }
+});
+
+test('missing duration_ts prevents decoded-frame counting', () => {
+  const f = make('duration-missing.mp4', [...moving(4), ...speechLike(4)]);
+  const countCalls = [];
+  const r = analyzeMediaQa(f, {
+    runner: durationProbeRunner('', countCalls)
+  });
+
+  assert.equal(countCalls.length, 0);
+  assert.ok(r.unavailable.some(
+    (item) => item.check === 'single_colour' &&
+      item.reason === 'DURATION_UNKNOWN'
+  ));
+  assert.equal(r.single_colour.ran, false);
+});
+
+test('invalid duration_ts prevents decoded-frame counting', () => {
+  const f = make('duration-invalid.mp4', [...moving(4), ...speechLike(4)]);
+  const countCalls = [];
+  const r = analyzeMediaQa(f, {
+    runner: durationProbeRunner('12.5\n', countCalls)
+  });
+
+  assert.equal(countCalls.length, 0);
+  assert.ok(r.unavailable.some(
+    (item) => item.check === 'single_colour' &&
+      item.reason === 'INVALID_DURATION_TS'
+  ));
+  assert.equal(r.single_colour.ran, false);
+});
+test('failed duration_ts probe prevents decoded-frame counting', () => {
+  const f = make('duration-probe-failed.mp4', [...moving(4), ...speechLike(4)]);
+  const countCalls = [];
+
+  const runner = (cmd, args, options) => {
+    if (
+      args.includes('-show_entries') &&
+      args.includes('stream=duration_ts')
+    ) {
+      return {
+        status: 1,
+        signal: null,
+        stdout: '',
+        stderr: 'synthetic duration probe failure',
+        error: null
+      };
+    }
+
+    if (args.includes('-count_frames')) {
+      countCalls.push(args);
+    }
+
+    return defaultRunner(cmd, args, options);
+  };
+
+  const r = analyzeMediaQa(f, { runner });
+
+  assert.equal(countCalls.length, 0);
+  assert.ok(r.unavailable.some(
+    (item) => item.check === 'single_colour' &&
+      item.reason === 'DURATION_TS_PROBE_FAILED'
+  ));
+  assert.equal(r.single_colour.ran, false);
+});
+test('24 fps / 511 frames: exact 511/24 duration completes without a terminating decimal', () => {
+  // 511 frames at 24 fps is 511/24 s. The denominator retains a factor of 3,
+  // so the duration is not a terminating decimal. The exact duration_ts and
+  // time base must still drive the measurement, while the FFmpeg expression
+  // uses an exact rational constant rather than failing the check.
+  const f = make('sc-24fps-511.mp4', [...moving(30), ...speechLike(22)], ['-frames:v', '511', '-shortest']);
+  const r = analyzeMediaQa(f);
+
+  assert.equal(r.status, QA_STATUS.COMPLETE, JSON.stringify(r.unavailable));
+  assert.equal(r.single_colour.ran, true, JSON.stringify(r.unavailable));
+  assert.equal(r.single_colour.binding_verified, true);
+  assert.equal(r.single_colour.expected_frame_count, 511);
+  assert.deepEqual(r.single_colour.window_labels, ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+  assert.ok(
+    !r.unavailable.some(
+      (item) => item.check === 'single_colour' && item.reason === 'NON_TERMINATING_DECIMAL'
+    ),
+    JSON.stringify(r.unavailable)
+  );
+});
 test('black and frozen ratios: in-range results are unchanged', () => {
   const f = make('ratio-normal.mp4', [...moving(4), ...speechLike(4)]);
   const base = analyzeMediaQa(f, { runner: detectorRunner('') });

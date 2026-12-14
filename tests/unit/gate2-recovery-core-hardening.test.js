@@ -214,7 +214,7 @@ describe('migrations 0034, 0035 and 0036 on a database upgraded from 0033', () =
       const before = ids(storage).length;
 
       await storage.migrate();
-      assert.deepEqual(ids(storage).slice(before), ['0034_claim_sources_basis.sql', '0035_gate2_review_recoveries.sql', '0036_gate2_evaluation_records_and_dispositions.sql', '0037_publication_attempt_ownership.sql', '0038_publication_snapshots_and_attempt_history.sql']);
+      assert.deepEqual(ids(storage).slice(before), ['0034_claim_sources_basis.sql', '0035_gate2_review_recoveries.sql', '0036_gate2_evaluation_records_and_dispositions.sql', '0037_publication_attempt_ownership.sql', '0038_publication_snapshots_and_attempt_history.sql', '0039_cost_accounting.sql', '0040_provider_calls_guards.sql', '0041_p1_discovery_runs_feeds_audit.sql', '0042_p1_discovery_items_headline_evidence.sql', '0043_p1_candidate_claims_headline_links.sql', '0044_p1_lifecycle_guards.sql']);
       const objects = storage.all("SELECT name FROM sqlite_master WHERE name IN ('gate2_review_dispositions', 'gate2_compliance_records_evaluation_required', 'content_versions_gate2_disposition_terminal', 'content_versions_gate2_disposition_insert_guard') ORDER BY name").map((r) => r.name);
       assert.equal(objects.length, 4, `0036 objects present: ${objects}`);
       assert.match(storage.get("SELECT sql FROM sqlite_master WHERE name = 'content_versions_needs_review_exit_guard'").sql, /gate2_review_dispositions/, 'the 0035 exit guard was replaced by the 0036 version');

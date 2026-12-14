@@ -4,6 +4,7 @@ import { selectDefaultResearchSourceProvider } from '../../src/index.js';
 import { TavilySearchProvider } from '../../src/providers/research/TavilySearchProvider.js';
 import { GoogleNewsRssSearchProvider } from '../../src/providers/research/GoogleNewsRssSearchProvider.js';
 import { DuckDuckGoSearchProvider } from '../../src/providers/research/DuckDuckGoSearchProvider.js';
+import { GdeltSearchProvider } from '../../src/providers/research/GdeltSearchProvider.js';
 import { FallbackResearchSourceProvider } from '../../src/providers/research/FallbackResearchSourceProvider.js';
 
 function withTavilyKey(value, fn) {
@@ -18,10 +19,14 @@ function withTavilyKey(value, fn) {
   }
 }
 
-test('selects GoogleNewsRssSearchProvider (R0 default) when TAVILY_API_KEY is not configured', () => {
+test('selects a FallbackResearchSourceProvider wrapping GoogleNewsRssSearchProvider (resolution on) + GDELT when TAVILY_API_KEY is not configured', () => {
   withTavilyKey(undefined, () => {
     const provider = selectDefaultResearchSourceProvider();
-    assert.ok(provider instanceof GoogleNewsRssSearchProvider);
+    assert.ok(provider instanceof FallbackResearchSourceProvider);
+    assert.ok(provider._primary instanceof GoogleNewsRssSearchProvider);
+    assert.equal(provider._primary._resolveWrapperUrls, true);
+    assert.ok(provider._fallback instanceof GdeltSearchProvider);
+    assert.equal(provider._stampProviderId, true);
   });
 });
 

@@ -5,6 +5,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { REGISTRY } from '../../src/providers/llm/candidates.js';
 import { createVirtualClock, createPacingRig, gaps } from '../helpers/virtualClock.js';
 import { resetProviderHealth, isProviderCoolingDown, providerCooldownRemainingMs } from '../../src/providers/llm/providerHealth.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Phase 1 (provider cooldown/health-memory) shares process-wide state with
 // every other test file's provider/router tests (module-level singleton).
@@ -51,7 +52,7 @@ function textResponse(status, text, headers = {}) {
 
 test('healthCheck: true when an API key is configured, false when missing -- never calls the network', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => { fetchCalls++; throw new Error('should not be called'); };
+  const fetchImpl = markTestTransport(async () => { fetchCalls++; throw new Error('should not be called'); });
 
   const withKey = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
   assert.equal(await withKey.healthCheck(), true);
@@ -64,7 +65,7 @@ test('healthCheck: true when an API key is configured, false when missing -- nev
 
 test('complete(): missing API key fails safely and explicitly, no network call', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => { fetchCalls++; throw new Error('should not be called'); };
+  const fetchImpl = markTestTransport(async () => { fetchCalls++; throw new Error('should not be called'); });
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => undefined });
 
   await assert.rejects(
@@ -76,7 +77,7 @@ test('complete(): missing API key fails safely and explicitly, no network call',
 
 test('complete(): constructs a well-formed request and maps a real-shaped response into the LLMProvider contract', async () => {
   let capturedUrl, capturedInit;
-  const fetchImpl = async (url, init) => {
+  const fetchImpl = markTestTransport(async (url, init) => {
     capturedUrl = url;
     capturedInit = init;
     return jsonResponse(200, {
@@ -85,7 +86,7 @@ test('complete(): constructs a well-formed request and maps a real-shaped respon
       candidates: [{ content: { parts: [{ text: 'Hello from Gemini.' }] } }],
       usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4 }
     });
-  };
+  });
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   const result = await provider.complete({ prompt: 'hi', system: 'be terse', maxTokens: 50 });
@@ -110,7 +111,7 @@ test('complete(): constructs a well-formed request and maps a real-shaped respon
 
 test('complete(): a non-OK, non-429 HTTP response is an explicit failure after exactly one attempt, never retried', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => { fetchCalls++; return jsonResponse(401, { error: { message: 'API key not valid' } }); };
+  const fetchImpl = markTestTransport(async () => { fetchCalls++; return jsonResponse(401, { error: { message: 'API key not valid' } }); });
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'bad-key' });
 
   await assert.rejects(() => provider.complete({ prompt: 'hi' }), /HTTP 401/);
@@ -119,14 +120,14 @@ test('complete(): a non-OK, non-429 HTTP response is an explicit failure after e
 
 test('complete(): a persistent 429 is retried exactly once, then throws with diagnostics from the final attempt', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     return jsonResponse(
       429,
       { error: { code: 429, message: 'Resource has been exhausted', status: 'RESOURCE_EXHAUSTED' } },
       { 'retry-after': '12' }
     );
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -152,7 +153,7 @@ test('complete(): a persistent 429 is retried exactly once, then throws with dia
 
 test('complete(): a transient 429 followed by a 200 succeeds on the retry, using the second response', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     if (fetchCalls === 1) {
       return jsonResponse(429, { error: { message: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '1' });
@@ -163,7 +164,7 @@ test('complete(): a transient 429 followed by a 200 succeeds on the retry, using
       candidates: [{ content: { parts: [{ text: 'Second attempt succeeded.' }] } }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 }
     });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -178,7 +179,7 @@ test('complete(): a transient 429 followed by a 200 succeeds on the retry, using
 
 test('complete(): the 429 retry delay is derived from a present Retry-After header, not the fallback', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     if (fetchCalls === 1) {
       return jsonResponse(429, { error: { message: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '3' });
@@ -187,7 +188,7 @@ test('complete(): the 429 retry delay is derived from a present Retry-After head
       candidates: [{ content: { parts: [{ text: 'ok' }] } }],
       usageMetadata: {}
     });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -199,7 +200,7 @@ test('complete(): the 429 retry delay is derived from a present Retry-After head
 
 test('complete(): a 429 with no Retry-After header falls back to the fixed bounded delay', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     if (fetchCalls === 1) {
       return jsonResponse(429, { error: { message: 'RESOURCE_EXHAUSTED' } });
@@ -208,7 +209,7 @@ test('complete(): a 429 with no Retry-After header falls back to the fixed bound
       candidates: [{ content: { parts: [{ text: 'ok' }] } }],
       usageMetadata: {}
     });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -226,7 +227,7 @@ test('complete(): a 429 with no Retry-After header falls back to the fixed bound
 // and immediately hit the same quota window again.
 test('complete(): a 429 with no Retry-After header uses Gemini\'s own RetryInfo detail, not the fixed fallback', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     if (fetchCalls === 1) {
       return jsonResponse(429, {
@@ -246,7 +247,7 @@ test('complete(): a 429 with no Retry-After header uses Gemini\'s own RetryInfo 
       candidates: [{ content: { parts: [{ text: 'ok' }] } }],
       usageMetadata: {}
     });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -260,7 +261,7 @@ test('complete(): a 429 with no Retry-After header uses Gemini\'s own RetryInfo 
 // "Please retry in Ns." text inside error.message.
 test('complete(): a 429 with no RetryInfo detail falls back to parsing "Please retry in Ns" from the message', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     if (fetchCalls === 1) {
       return jsonResponse(429, {
@@ -274,7 +275,7 @@ test('complete(): a 429 with no RetryInfo detail falls back to parsing "Please r
       candidates: [{ content: { parts: [{ text: 'ok' }] } }],
       usageMetadata: {}
     });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -286,7 +287,7 @@ test('complete(): a 429 with no RetryInfo detail falls back to parsing "Please r
 
 test('complete(): a non-JSON error body is preserved as a bounded text diagnostic, never an enormous exception', async () => {
   const hugeBody = 'x'.repeat(10_000);
-  const fetchImpl = async () => textResponse(503, hugeBody);
+  const fetchImpl = markTestTransport(async () => textResponse(503, hugeBody));
   // 503 is retried; inject the sleeps (retry delay + pacing) so nothing waits in real time.
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl: async () => {}, ...virtualPacing() });
 
@@ -309,7 +310,7 @@ test('complete(): a non-JSON error body is preserved as a bounded text diagnosti
 });
 
 test('complete(): a 200 response with no completion text is an explicit failure, never fabricated', async () => {
-  const fetchImpl = async () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: '' }] } }] });
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: '' }] } }] }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   await assert.rejects(() => provider.complete({ prompt: 'hi' }), /no usable completion text/);
@@ -333,7 +334,7 @@ function okResponse(text = 'ok') {
 }
 
 test('pacing: the first request is never delayed', async () => {
-  const fetchImpl = async () => okResponse();
+  const fetchImpl = markTestTransport(async () => okResponse());
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   // nowImpl is irrelevant for a first call -- fixed value just to make
@@ -392,7 +393,7 @@ test('pacing: three consecutive requests each respect the 4.5s floor relative to
 // request-start floor, on top of (not instead of) its own retry delay.
 test('pacing: every retry HTTP attempt is subject to the global 4500ms request-start floor, in addition to the unchanged retry delay', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     // Call 1 (first complete()) succeeds. Call 2 (second complete()'s first
     // attempt) is a 429 with Retry-After 1s; call 3 (its retry) succeeds.
@@ -400,7 +401,7 @@ test('pacing: every retry HTTP attempt is subject to the global 4500ms request-s
       return jsonResponse(429, { error: { message: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '1' });
     }
     return fetchCalls === 1 ? okResponse('ok') : okResponse('Retried successfully.');
-  };
+  });
   const rig = createPacingRig();
   const provider = new GeminiProvider({ fetchImpl: rig.wrapFetch(fetchImpl), apiKeyProvider: () => 'key123', ...rig.opts });
 
@@ -422,14 +423,14 @@ test('complete(): a request that never resolves is aborted after GEMINI_REQUEST_
   t.mock.timers.enable({ apis: ['setTimeout'] });
 
   let capturedSignal;
-  const fetchImpl = (url, init) => {
+  const fetchImpl = markTestTransport((url, init) => {
     capturedSignal = init.signal;
     // Never resolves on its own -- only settles if the request is aborted.
     return new Promise((_resolve, reject) => {
       // Real fetch rejects with signal.reason (verified on Node v22.23.3): the adapter's own TimeoutError.
       init.signal.addEventListener('abort', () => reject(init.signal.reason));
     });
-  };
+  });
   // A timeout/abort is now retried exactly once (bounded transient retry);
   // sleepImpl is injected so the 1s backoff never waits in real time.
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl: async () => {}, nowImpl: farClock() });
@@ -466,10 +467,10 @@ test('complete(): a request that resolves after the old 60s timeout, but before 
 
   let capturedSignal;
   let resolveFetch;
-  const fetchImpl = (url, init) => {
+  const fetchImpl = markTestTransport((url, init) => {
     capturedSignal = init.signal;
     return new Promise((resolve) => { resolveFetch = resolve; });
-  };
+  });
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   const pending = provider.complete({ prompt: 'hi' });
@@ -494,7 +495,7 @@ test('complete(): a request that resolves after the old 60s timeout, but before 
 // --- Phase 1: provider cooldown / health-memory ---
 
 test('Phase 1 / Test A + I: an exhausted 429 retry records a cooldown derived from Gemini\'s own RetryInfo.retryDelay', async () => {
-  const fetchImpl = async () => jsonResponse(429, {
+  const fetchImpl = markTestTransport(async () => jsonResponse(429, {
     error: {
       code: 429,
       message: 'Resource has been exhausted. Please retry in 6.203550290s.',
@@ -503,7 +504,7 @@ test('Phase 1 / Test A + I: an exhausted 429 retry records a cooldown derived fr
         { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '6.203550290s' }
       ]
     }
-  }); // no Retry-After header -- forces the RetryInfo-detail path, unchanged by Phase 1
+  })); // no Retry-After header -- forces the RetryInfo-detail path, unchanged by Phase 1
   const sleepImpl = async () => {};
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
 
@@ -516,7 +517,7 @@ test('Phase 1 / Test A + I: an exhausted 429 retry records a cooldown derived fr
 });
 
 test('Phase 1 / Test E: an ordinary (non-429) failure does not record a cooldown', async () => {
-  const fetchImpl = async () => jsonResponse(403, { error: { message: 'forbidden' } });
+  const fetchImpl = markTestTransport(async () => jsonResponse(403, { error: { message: 'forbidden' } }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   await assert.rejects(() => provider.complete({ prompt: 'hi' }), /HTTP 403/);
@@ -524,9 +525,9 @@ test('Phase 1 / Test E: an ordinary (non-429) failure does not record a cooldown
 });
 
 test('Phase 1 / Test F: a successful call does not record a cooldown', async () => {
-  const fetchImpl = async () => jsonResponse(200, {
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, {
     candidates: [{ content: { parts: [{ text: 'ok' }] } }]
-  });
+  }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   await provider.complete({ prompt: 'hi' });
@@ -534,7 +535,7 @@ test('Phase 1 / Test F: a successful call does not record a cooldown', async () 
 });
 
 test('Phase 1 / Test G: a 200 response with no usable completion text does not record a cooldown (content validation is not a rate-limit event)', async () => {
-  const fetchImpl = async () => jsonResponse(200, { candidates: [] });
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, { candidates: [] }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123' });
 
   await assert.rejects(() => provider.complete({ prompt: 'hi' }), /no usable completion text/);
@@ -543,10 +544,10 @@ test('Phase 1 / Test G: a 200 response with no usable completion text does not r
 
 test('Phase 1: existing 429 retry/retryDelay/bounded-attempt behavior is unchanged by the cooldown addition', async () => {
   let fetchCalls = 0;
-  const fetchImpl = async () => {
+  const fetchImpl = markTestTransport(async () => {
     fetchCalls++;
     return jsonResponse(429, { error: { message: 'still limited' } }, { 'retry-after': '5' });
-  };
+  });
   const sleepCalls = [];
   const sleepImpl = async (ms) => { sleepCalls.push(ms); };
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl, ...virtualPacing() });
@@ -560,12 +561,12 @@ test('Phase 1: existing 429 retry/retryDelay/bounded-attempt behavior is unchang
 // Observability: Gemini's `candidates[0].finishReason` is surfaced as
 // `finishReason` when present; otherwise the result shape is unchanged.
 test('complete(): exposes candidates[0].finishReason as finishReason when Gemini reports one', async () => {
-  const fetchImpl = async () => jsonResponse(200, {
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, {
     responseId: 'req-max',
     modelVersion: 'gemini-3.5-flash-lite',
     candidates: [{ content: { parts: [{ text: '[{"claim":"trunc' }] }, finishReason: 'MAX_TOKENS' }],
     usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4 }
-  });
+  }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl: async () => {} });
 
   const result = await provider.complete({ prompt: 'hi' });
@@ -575,12 +576,12 @@ test('complete(): exposes candidates[0].finishReason as finishReason when Gemini
 });
 
 test('complete(): no finishReason in the response -> no finishReason key, rest of the result unchanged', async () => {
-  const fetchImpl = async () => jsonResponse(200, {
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, {
     responseId: 'req-nofr',
     modelVersion: 'gemini-3.5-flash-lite',
     candidates: [{ content: { parts: [{ text: 'ok' }] } }],
     usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 }
-  });
+  }));
   const provider = new GeminiProvider({ fetchImpl, apiKeyProvider: () => 'key123', sleepImpl: async () => {} });
 
   const result = await provider.complete({ prompt: 'hi' });
@@ -646,4 +647,34 @@ test('pacing: a provider constructed without pacingState keeps private state (no
   const b = new GeminiProvider({ apiKeyProvider: () => 'k' });
   assert.notEqual(a._pacing, b._pacing);
   assert.notEqual(a._pacing, sharedPacingState);
+});
+
+test('R-4: every redirect status is manual, throws deterministically without retry, and the API key is sent exactly once', async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const inits = [];
+    const fetchImpl = markTestTransport(async (url, init) => {
+      inits.push(init);
+      return jsonResponse(status, { error: { message: 'redirect refused' } }, { location: 'http://127.0.0.1:9/secret' });
+    });
+    const provider = new GeminiProvider({
+      fetchImpl, apiKeyProvider: () => 'gemini-test-key', sleepImpl: async () => {}, ...virtualPacing(),
+    });
+
+    await assert.rejects(() => provider.complete({ prompt: 'p' }), new RegExp(String(status)));
+    assert.equal(inits.length, 1, `HTTP ${status}: exactly one attempt, never a follow and never retried`);
+    assert.equal(inits[0].redirect, 'manual', `HTTP ${status}: redirect handling must be manual`);
+    assert.equal(inits[0].headers['x-goog-api-key'], 'gemini-test-key', `HTTP ${status}: key sent once, to the endpoint only`);
+    assert.equal(inits[0].method, 'POST', `HTTP ${status}: method/body encoding preserved`);
+  }
+});
+
+test('R-4: an unbranded custom transport is refused before any fetch (key never sent)', async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return jsonResponse(200, { candidates: [{ content: { parts: [{ text: 'ok' }] } }] }); };
+  const provider = new GeminiProvider({
+    fetchImpl, apiKeyProvider: () => 'gemini-test-key', sleepImpl: async () => {}, ...virtualPacing(),
+  });
+
+  await assert.rejects(() => provider.complete({ prompt: 'p' }), /unpinned fetch transport/);
+  assert.equal(calls, 0, 'unbranded transport must never be invoked');
 });

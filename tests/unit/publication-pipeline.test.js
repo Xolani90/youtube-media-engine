@@ -15,6 +15,7 @@ import { config } from '../../src/config/index.js';
 import { passGate2, prepareGate2Evidence, runGate2, recordVerification } from '../helpers/gate2.js';
 import { verifyGate2Pass } from '../../src/compliance/verify.js';
 import { failingQcGate } from '../helpers/publication-qc.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 /**
  * These tests exercise the provider-neutral core only, via a mock
@@ -2321,7 +2322,7 @@ test('ADR-0030 (real YouTubeAdapter + mocked fetch): standing PUBLIC request, Yo
     if (String(url).includes('upload.example.com/s1')) return jsonRes(200, { id: 'REALYT1', status: { privacyStatus: 'private' } });
     throw new Error(`unexpected fetch ${url}`);
   };
-  const adapter = new YouTubeAdapter({ fetchImpl, credentialsProvider: () => ({ clientId: 'c', clientSecret: 's', refreshToken: 'r' }) });
+  const adapter = new YouTubeAdapter({ fetchImpl: markTestTransport(fetchImpl), credentialsProvider: () => ({ clientId: 'c', clientSecret: 's', refreshToken: 'r' }) });
 
   const first = await withLiveAuthorized([STANDING], () => runPublication({ storage, contentBriefId, provider: 'youtube', adapter }));
   assert.equal(sentPrivacy, 'public');

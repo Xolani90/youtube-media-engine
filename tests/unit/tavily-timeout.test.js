@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TavilySearchProvider } from '../../src/providers/research/TavilySearchProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 function jsonResponse(status, body) {
   return {
@@ -12,10 +13,10 @@ function jsonResponse(status, body) {
 }
 
 test('timeout: normal successful response returns candidates', async () => {
-  const fetchImpl = async (_url, opts) => {
+  const fetchImpl = markTestTransport(async (_url, opts) => {
     assert.ok(opts.signal, 'fetch must receive an AbortSignal');
     return jsonResponse(200, { results: [{ url: 'https://example.com/a', title: 'A', content: 'snippet' }] });
-  };
+  });
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.equal(result.candidates.length, 1);
@@ -23,7 +24,7 @@ test('timeout: normal successful response returns candidates', async () => {
 });
 
 test('timeout: HTTP error response propagates status', async () => {
-  const fetchImpl = async () => jsonResponse(429, { error: 'rate limited' });
+  const fetchImpl = markTestTransport(async () => jsonResponse(429, { error: 'rate limited' }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.equal(result.candidates.length, 0);
@@ -31,7 +32,7 @@ test('timeout: HTTP error response propagates status', async () => {
 });
 
 test('timeout: network failure returns structured failure', async () => {
-  const fetchImpl = async () => { throw new Error('ECONNREFUSED'); };
+  const fetchImpl = markTestTransport(async () => { throw new Error('ECONNREFUSED'); });
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.equal(result.candidates.length, 0);
@@ -39,12 +40,12 @@ test('timeout: network failure returns structured failure', async () => {
 });
 
 test('timeout: fetch that never resolves settles within bounded time', async () => {
-  const fetchImpl = (_url, opts) => new Promise((resolve, reject) => {
+  const fetchImpl = markTestTransport((_url, opts) => new Promise((resolve, reject) => {
     // never resolve; listen for abort to clean up
     if (opts && opts.signal) {
       opts.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
     }
-  });
+  }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 50 });
   const start = Date.now();
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
@@ -56,10 +57,10 @@ test('timeout: fetch that never resolves settles within bounded time', async () 
 
 test('timeout: abort signal is passed to the actual fetch request', async () => {
   let receivedSignal = null;
-  const fetchImpl = async (_url, opts) => {
+  const fetchImpl = markTestTransport(async (_url, opts) => {
     receivedSignal = opts.signal;
     return jsonResponse(200, { results: [] });
-  };
+  });
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.ok(receivedSignal instanceof AbortSignal, 'fetch must receive an AbortSignal');
@@ -68,7 +69,7 @@ test('timeout: abort signal is passed to the actual fetch request', async () => 
 test('timeout: cleanup after successful completion (no dangling timer)', async () => {
   // We cannot directly inspect the timer, but we verify the call settles and
   // repeated calls work (no leaked state).
-  const fetchImpl = async () => jsonResponse(200, { results: [] });
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, { results: [] }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   const result2 = await provider.discoverCandidates({ query: 'q2', maxResults: 5 });
@@ -76,7 +77,7 @@ test('timeout: cleanup after successful completion (no dangling timer)', async (
 });
 
 test('timeout: cleanup after ordinary failure', async () => {
-  const fetchImpl = async () => jsonResponse(500, { error: 'boom' });
+  const fetchImpl = markTestTransport(async () => jsonResponse(500, { error: 'boom' }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.match(result.failures[0].error, /Tavily HTTP 500/);
@@ -86,11 +87,11 @@ test('timeout: cleanup after ordinary failure', async () => {
 });
 
 test('timeout: malformed JSON response returns structured failure', async () => {
-  const fetchImpl = async () => ({
+  const fetchImpl = markTestTransport(async () => ({
     ok: true, status: 200,
     json: async () => { throw new Error('bad json'); },
     text: async () => 'not json'
-  });
+  }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.equal(result.candidates.length, 0);
@@ -98,7 +99,7 @@ test('timeout: malformed JSON response returns structured failure', async () => 
 });
 
 test('timeout: missing results array returns structured failure', async () => {
-  const fetchImpl = async () => jsonResponse(200, { nope: true });
+  const fetchImpl = markTestTransport(async () => jsonResponse(200, { nope: true }));
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 1000 });
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });
   assert.equal(result.candidates.length, 0);
@@ -115,7 +116,7 @@ test('timeout: constructor clamps invalid timeout to default 20000', () => {
 });
 
 test('timeout: aborted fetch during body read is handled', async () => {
-  const fetchImpl = async (_url, opts) => {
+  const fetchImpl = markTestTransport(async (_url, opts) => {
     // Return a response whose json() never resolves unless aborted.
     return {
       ok: true, status: 200,
@@ -124,7 +125,7 @@ test('timeout: aborted fetch during body read is handled', async () => {
       }),
       text: async () => ''
     };
-  };
+  });
   const provider = new TavilySearchProvider({ apiKeyProvider: () => 'k', fetchImpl, timeoutMs: 50 });
   const start = Date.now();
   const result = await provider.discoverCandidates({ query: 'q', maxResults: 5 });

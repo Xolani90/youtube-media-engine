@@ -8,6 +8,7 @@ import { checkDuplicate, createDedupWorkloadBudget, DEDUP_RESULT } from '../../s
 import { LLMRouter } from '../../src/providers/llm/router.js';
 import { createVirtualClock } from '../helpers/virtualClock.js';
 import { GeminiProvider } from '../../src/providers/llm/GeminiProvider.js';
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Virtual monotonic clock for the pacing gate; retry delays stay on sleepImpl.
 function vp() { const c = createVirtualClock(); return { nowImpl: c.now, pacingSleepImpl: c.sleep }; }
@@ -132,9 +133,9 @@ test('dedup: diagnostics do not alter the returned result shape or budget accoun
 });
 
 test('Gemini: a non-429 client failure and a first-try success record nothing', async () => {
-  const bad = new GeminiProvider({ fetchImpl: async () => jsonResponse(401, { error: {} }), apiKeyProvider: () => 'k' });
+  const bad = new GeminiProvider({ fetchImpl: markTestTransport(async () => jsonResponse(401, { error: {} })), apiKeyProvider: () => 'k' });
   await assert.rejects(() => bad.complete({ prompt: 'p' }));
-  const good = new GeminiProvider({ fetchImpl: async () => geminiOk(), apiKeyProvider: () => 'k' });
+  const good = new GeminiProvider({ fetchImpl: markTestTransport(async () => geminiOk()), apiKeyProvider: () => 'k' });
   await good.complete({ prompt: 'p' });
   const snap = snapshotRunDiagnostics();
   assert.equal(snap.llm429Count, 0);
@@ -145,7 +146,7 @@ test('Gemini: 429 then success counts one 429 and the requested retry delay', as
   const responses = [jsonResponse(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '4' }), geminiOk()];
   const sleeps = [];
   const provider = new GeminiProvider({
-    fetchImpl: async () => responses.shift(), apiKeyProvider: () => 'k', sleepImpl: async (ms) => { sleeps.push(ms); }, ...vp()
+    fetchImpl: markTestTransport(async () => responses.shift()), apiKeyProvider: () => 'k', sleepImpl: async (ms) => { sleeps.push(ms); }, ...vp()
   });
   await provider.complete({ prompt: 'p' });
   const snap = snapshotRunDiagnostics();
@@ -158,7 +159,7 @@ test('Gemini: pacing-floor sleeps are NOT counted as retry sleep', async () => {
   const sleeps = [];
   const clock = createVirtualClock();
   const provider = new GeminiProvider({
-    fetchImpl: async () => geminiOk(), apiKeyProvider: () => 'k',
+    fetchImpl: markTestTransport(async () => geminiOk()), apiKeyProvider: () => 'k',
     sleepImpl: async () => {}, pacingSleepImpl: async (ms) => { sleeps.push(ms); await clock.sleep(ms); }, nowImpl: clock.now
   });
   await provider.complete({ prompt: 'a' });
@@ -172,7 +173,7 @@ test('Gemini: pacing-floor sleeps are NOT counted as retry sleep', async () => {
 test('Gemini: an exhausted 429 counts both 429s and a single retry sleep', async () => {
   const sleeps = [];
   const provider = new GeminiProvider({
-    fetchImpl: async () => jsonResponse(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED' } }),
+    fetchImpl: markTestTransport(async () => jsonResponse(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED' } })),
     apiKeyProvider: () => 'k', sleepImpl: async (ms) => { sleeps.push(ms); }, ...vp()
   });
   await assert.rejects(() => provider.complete({ prompt: 'p' }), /429/);
@@ -193,7 +194,7 @@ test('timeDiscovery: records elapsed, returns the wrapped result, and still reco
 
 test('formatRunDiagnostics emits one numeric-only line: no prompt text, no key material', async () => {
   const provider = new GeminiProvider({
-    fetchImpl: async () => jsonResponse(429, { error: { message: 'SECRET-BODY' } }), apiKeyProvider: () => 'SECRET-KEY', sleepImpl: async () => {}, ...vp()
+    fetchImpl: markTestTransport(async () => jsonResponse(429, { error: { message: 'SECRET-BODY' } })), apiKeyProvider: () => 'SECRET-KEY', sleepImpl: async () => {}, ...vp()
   });
   await assert.rejects(() => provider.complete({ prompt: 'SECRET-PROMPT' }));
   const line = formatRunDiagnostics();

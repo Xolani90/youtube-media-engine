@@ -15,6 +15,7 @@ import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
 import discoveryPolicy from '../../config/discovery_policy.json' with { type: 'json' };
 import scoringWeights from '../../config/scoring_weights.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 function freshStorage() {
   const dbPath = path.join(os.tmpdir(), `research-e2e-${Date.now()}-${Math.random()}.db`);
@@ -60,11 +61,11 @@ class SingleSourceProvider extends ResearchSourceProvider {
 }
 
 function fakeFetch(bodyByUrl) {
-  return async (url) => ({
+  return markTestTransport(async (url) => ({
     ok: true, status: 200,
     headers: { get: () => 'text/html' },
     text: async () => bodyByUrl[url] || '<html><body>No content</body></html>'
-  });
+  }));
 }
 
 function claimRouter(claimsToReturn) {
@@ -246,12 +247,12 @@ test('STOPPING CONDITION: max_acquisition_attempts reached with candidates remai
   const llmRouter = claimRouter([{ claim: 'Acme reported $1B in Q3 revenue.', claim_type: 'FACT', is_load_bearing: true }]);
   const policy = { ...researchPolicy, acquisition: { ...researchPolicy.acquisition, max_acquisition_attempts: 4 } };
 
-  const fetchImpl = async (url) => {
+  const fetchImpl = markTestTransport(async (url) => {
     if (url === urls[0]) {
       return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => '<html><body>Acme reported one billion dollars in Q3 revenue.</body></html>' };
     }
     return { ok: false, status: 500, headers: { get: () => 'text/html' }, text: async () => '' };
-  };
+  });
 
   const result = await runResearchProject({
     storage, opportunityId, sourceProvider: provider, llmRouter, policy,
@@ -324,7 +325,7 @@ test('REAL HANDOFF: an opportunity selected by the actual Discovery pipeline is 
   const runs = new SystemRunRecorder(storage);
   const { id: runId } = runs.start({ mode: 'SIMULATION' });
 
-  const source = new RssSource({ feedUrls: [`http://127.0.0.1:${port}/feed`] });
+  const source = new RssSource({ feedUrls: [`http://127.0.0.1:${port}/feed`], allowPrivateHosts: true });
   const { candidates } = await source.fetchCandidates();
   const observations = candidates.map((c) => source.normalize(c));
 

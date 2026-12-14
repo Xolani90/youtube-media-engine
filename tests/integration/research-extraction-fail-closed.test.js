@@ -9,6 +9,7 @@ import { LLMRouter } from '../../src/providers/llm/router.js';
 import { ResearchSourceProvider } from '../../src/research/ResearchSourceProvider.js';
 import { runResearchProject } from '../../src/research/pipeline.js';
 import researchPolicy from '../../config/research_policy.json' with { type: 'json' };
+import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
 // Fail-closed extraction at the pipeline level: a malformed / truncated /
 // empty extraction must never be persisted as a zero-claim "EXTRACTED"
@@ -43,10 +44,10 @@ class OneSource extends ResearchSourceProvider {
   async healthCheck() { return true; }
   async discoverCandidates() { return { candidates: [{ url: 'https://publisher-one.com/s', title: 't', snippet: 's' }] }; }
 }
-const fakeFetch = async () => ({
+const fakeFetch = markTestTransport(async () => ({
   ok: true, status: 200, headers: { get: () => 'text/html' },
   text: async () => '<html><body>An independent report covering the product topic in some detail.</body></html>'
-});
+}));
 function routerReturning(completion) {
   const registry = {
     'stub': () => ({
@@ -116,10 +117,10 @@ class TwoSources extends ResearchSourceProvider {
   }
 }
 const pageFor = (marker) => `<html><body>An independent report covering the product topic in some detail. ${marker}</body></html>`;
-const twoSourceFetch = async (url) => ({
+const twoSourceFetch = markTestTransport(async (url) => ({
   ok: true, status: 200, headers: { get: () => 'text/html' },
   text: async () => pageFor(String(url).includes('publisher-one') ? 'MARKERALPHA' : 'MARKERBETA')
-});
+}));
 const GOOD_CLAIM = 'Acme launched Widget in 2024.';
 // Source A (MARKERALPHA) always returns malformed JSON; source B returns a
 // valid one-claim extraction. Anything else (contradiction / verification
