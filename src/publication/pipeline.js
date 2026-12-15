@@ -742,9 +742,20 @@ export async function runPublication({
   // data/ when the caller supplied its own artifactsDir) and still resolves to
   // `data/publication_snapshots` for the production layout
   // `<mediaArtifactsDir>/<contentVersionId>/video.mp4`.
-  const mediaArtifactsRoot = path.dirname(path.dirname(mediaArtifact.artifact_path));
+  const artifactDir = path.dirname(mediaArtifact.artifact_path);
+  const mediaArtifactsRoot = path.dirname(artifactDir);
+  // Production layout is <mediaArtifactsDir>/<contentVersionId>/video.mp4,
+  // which resolves to data/publication_snapshots as before. Any other
+  // (shallower) layout — e.g. an artifact directly in os.tmpdir() on
+  // POSIX, where dirname-twice lands on the filesystem root and the
+  // snapshot directory creation fails with EACCES — falls back to a
+  // publication_snapshots directory BESIDE the artifact file, which is
+  // always writable relative to the artifact's own location. (Remote
+  // CI run 49348933738: every publication test hit this on Ubuntu.)
   const snapshotRoot = snapshotRootOverride
-    ?? path.join(path.dirname(mediaArtifactsRoot), 'publication_snapshots');
+    ?? (path.basename(artifactDir) === contentVersion.id
+      ? path.join(path.dirname(mediaArtifactsRoot), 'publication_snapshots')
+      : path.join(artifactDir, 'publication_snapshots'));
   let snapshotResult;
   try {
     snapshotResult = createPublicationSnapshot({

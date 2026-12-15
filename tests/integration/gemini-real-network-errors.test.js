@@ -91,7 +91,9 @@ async function runWith(router) {
 
 for (const [label, target, cause] of [
   ['connection refused', (init) => fetch(refusedUrl, init), 'ECONNREFUSED'],
-  ['connection reset', (init) => fetch(resetUrl, init), 'ECONNRESET'],
+  // Node 20/undici on Linux surfaces a reset as UND_ERR_SOCKET; Node 22
+  // surfaces ECONNRESET. Both are the genuine reset cause.
+  ['connection reset', (init) => fetch(resetUrl, init), /^(ECONNRESET|UND_ERR_SOCKET)$/],
   ['DNS failure', (init) => fetch('http://no-such-host.invalid/', init), /^(ENOTFOUND|EAI_AGAIN)$/]
 ]) {
   test(`genuine undici ${label}: retried once, classified TRANSIENT, original error preserved`, async () => {

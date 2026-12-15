@@ -8,7 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { TikTokAdapter } from '../../src/publication/tiktok/TikTokAdapter.js';
 import { SESSION_TLS_KEY, SESSION_TLS_CERT } from '../helpers/sessionTlsFixture.js';
-import { createPinnedTransport } from '../../src/network/ssrfGuard.js';
+import { createLoopbackSessionTransport, listenOnAssignedLoopbackPort } from '../helpers/loopbackSessionTransport.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
@@ -49,24 +49,6 @@ function makeFetchMock(responders) {
 
 function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
-}
-
-/** Listen on 443 with retry: sibling test files bind 443 in parallel child
- * processes during gate runs; transient EADDRINUSE must not flake. */
-async function listen443(server) {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(443, '127.0.0.1', resolve);
-      });
-      return;
-    } catch (err) {
-      if (err?.code !== 'EADDRINUSE') throw err;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error('port 443 unavailable after retries (parallel test collision)');
 }
 
 function noSleep() {
@@ -176,12 +158,15 @@ test('R-1 real socket: session PUT redirect statuses are never followed (pinned 
       res.writeHead(404); res.end('unexpected');
     });
   });
-  await listen443(sessionServer);
+  const sessionPort = await listenOnAssignedLoopbackPort(sessionServer);
+  assert.notEqual(sessionPort, 443, 'the fixture must not depend on a privileged port');
   try {
-    // Test-only pinned transport: branded pinned, DNS stubbed to loopback,
-    // private resolutions allowed ONLY here (production adapters resolve
-    // the real global fetch to the strictly pinned transport instead).
-    const pinnedTestTransport = createPinnedTransport({
+    // Test-only pinned transport: real pinned delegate (DNS stubbed to
+    // loopback, private resolutions allowed ONLY here) with the provider
+    // dials remapped to the OS-assigned loopback port. Production adapters
+    // resolve the real global fetch to the strictly pinned transport instead.
+    const pinnedTestTransport = createLoopbackSessionTransport({
+      port: sessionPort,
       dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
       allowPrivateHosts: true,
       ca: SESSION_TLS_CERT,

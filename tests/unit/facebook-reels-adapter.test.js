@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { FacebookReelsAdapter } from '../../src/publication/facebook/FacebookReelsAdapter.js';
+import { createLoopbackSessionTransport, listenOnAssignedLoopbackPort } from '../helpers/loopbackSessionTransport.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { markTestTransport } from '../../src/network/ssrfGuard.js';
 
@@ -41,24 +42,6 @@ function makeFetchMock(responders) {
     }
     throw new Error(`Unmocked fetch call: ${url}`);
   });
-}
-
-/** Listen on 443 with retry: sibling test files bind 443 in parallel child
- * processes during gate runs; transient EADDRINUSE must not flake. */
-async function listen443(server) {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(443, '127.0.0.1', resolve);
-      });
-      return;
-    } catch (err) {
-      if (err?.code !== 'EADDRINUSE') throw err;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error('port 443 unavailable after retries (parallel test collision)');
 }
 
 function jsonResponse(status, body) {
@@ -127,7 +110,6 @@ test('R-1 real socket: remaining redirect statuses (301/302/303/308) are explici
   const https = (await import('node:https')).default;
   const http2 = (await import('node:http')).default;
   const { SESSION_TLS_KEY, SESSION_TLS_CERT } = await import('../helpers/sessionTlsFixture.js');
-  const { createPinnedTransport } = await import('../../src/network/ssrfGuard.js');
   let secretHits = 0;
   const secretServer = http2.createServer((req, res) => { secretHits++; res.end('secret'); });
   await new Promise((resolve) => secretServer.listen(0, '127.0.0.1', resolve));
@@ -154,9 +136,11 @@ test('R-1 real socket: remaining redirect statuses (301/302/303/308) are explici
       res.writeHead(404); res.end('unexpected');
     });
   });
-  await listen443(sessionServer);
+  const sessionPort = await listenOnAssignedLoopbackPort(sessionServer);
+  assert.notEqual(sessionPort, 443, 'the fixture must not depend on a privileged port');
   try {
-    const pinnedTestTransport = createPinnedTransport({
+    const pinnedTestTransport = createLoopbackSessionTransport({
+      port: sessionPort,
       dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
       allowPrivateHosts: true,
       ca: SESSION_TLS_CERT,

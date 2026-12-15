@@ -6,9 +6,11 @@
  * graph.facebook.com, www.googleapis.com, oauth2.googleapis.com,
  * upload.youtube.com, localhost, IP 127.0.0.1). Valid 2026-01-01 ..
  * 2036-01-01 (backdated start, same clock-jump rationale as tlsFixture.js).
- * Used only with a loopback HTTPS server on port 443 plus a stub DNS lookup
- * in a *test* pinned transport (createPinnedTransport with
- * allowPrivateHosts) — never in production paths. Generated with
+ * Used only with a loopback HTTPS server on an OS-assigned unprivileged port
+ * plus a stub DNS lookup and a port-remapping *test* transport
+ * (createLoopbackSessionTransport, which delegates to createPinnedTransport
+ * with allowPrivateHosts) — never in production paths. Port 443 is never
+ * bound: unprivileged CI runners cannot bind privileged ports. Generated with
  * OpenSSL 3.5.9 (openssl req -x509 -newkey rsa:2048 -nodes
  * -subj /CN=upload.example.com -addext subjectAltName=<SAN list above>
  * -not_before 20260101000000Z -not_after 20360101000000Z).

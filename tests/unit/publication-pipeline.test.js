@@ -243,6 +243,37 @@ test('confirmed SUCCESS: persists a PUBLISHED row and transitions FINAL_COMPLIAN
   cleanup(storage, dbPath, videoFile);
 });
 
+// Regression (remote CI run 49348933738): an artifact placed DIRECTLY in
+// os.tmpdir() (shallow layout, not <mediaArtifactsDir>/<version>/file)
+// must still snapshot beside itself. The old dirname-twice derivation
+// resolved to the filesystem root on POSIX (/publication_snapshots,
+// EACCES) and every publication structural-failed there, while passing
+// on Windows only because Temp is deep. Assert the snapshot lands in
+// <tmpdir>/publication_snapshots — discriminating on every platform.
+test('snapshot root for a shallow (tmpdir-root) artifact is beside the artifact, not above the temp root', async () => {
+  const { storage, dbPath } = freshStorage();
+  await storage.migrate();
+  const videoFile = path.join(os.tmpdir(), `pub-video-${crypto.randomUUID()}.mp4`);
+  fs.writeFileSync(videoFile, 'fake mp4 bytes');
+  const { contentBriefId, contentVersionId } = seedFullyEligibleContent(storage, { mediaFilePath: videoFile });
+
+  let snapshotPath = null;
+  const result = await withLiveAuthorized([`publish:mock:${contentVersionId}`], async () => {
+    const adapter = new MockAdapter({ status: PUBLICATION_RESULT_STATUS.SUCCESS, provider: 'mock', providerItemId: 'vid123', providerUrl: 'https://youtu.be/vid123' });
+    const r = await runPublication({ storage, contentBriefId, provider: 'mock', adapter });
+    snapshotPath = adapter.calls[0]?.request?.mediaFilePath ?? null;
+    return r;
+  });
+
+  assert.equal(result.outcome, 'PUBLISHED');
+  assert.ok(snapshotPath, 'adapter received a snapshot path');
+  assert.equal(path.dirname(snapshotPath), path.join(os.tmpdir(), 'publication_snapshots'));
+  assert.equal(fs.existsSync(snapshotPath), true);
+
+  cleanup(storage, dbPath, videoFile, snapshotPath);
+  try { fs.rmdirSync(path.join(os.tmpdir(), 'publication_snapshots')); } catch { /* shared dir may remain for other tests */ }
+});
+
 test('normal success: durable PENDING claim is committed and visible through an independent SQLite connection before adapter returns', async () => {
   const { storage, dbPath } = freshStorage();
   await storage.migrate();

@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { YouTubeAdapter } from '../../src/publication/youtube/YouTubeAdapter.js';
 import { PUBLICATION_RESULT_STATUS } from '../../src/publication/constants.js';
 import { markTestTransport } from '../../src/network/ssrfGuard.js';
+import { createLoopbackSessionTransport, listenOnAssignedLoopbackPort } from '../helpers/loopbackSessionTransport.js';
 
 function fakeCredentials() {
   return { clientId: 'client', clientSecret: 'secret', refreshToken: 'refresh' };
@@ -41,24 +42,6 @@ function makeFetchMock(responders) {
     }
     throw new Error(`Unmocked fetch call: ${url}`);
   });
-}
-
-/** Listen on 443 with retry: sibling test files bind 443 in parallel child
- * processes during gate runs; transient EADDRINUSE must not flake. */
-async function listen443(server) {
-  for (let attempt = 0; attempt < 40; attempt++) {
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(443, '127.0.0.1', resolve);
-      });
-      return;
-    } catch (err) {
-      if (err?.code !== 'EADDRINUSE') throw err;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error('port 443 unavailable after retries (parallel test collision)');
 }
 
 function jsonResponse(status, body, headers = {}) {
@@ -961,7 +944,6 @@ test('R-1 real socket: status-query and chunk-PUT redirects over the pinned tran
   const https = (await import('node:https')).default;
   const http2 = (await import('node:http')).default;
   const { SESSION_TLS_KEY, SESSION_TLS_CERT } = await import('../helpers/sessionTlsFixture.js');
-  const { createPinnedTransport } = await import('../../src/network/ssrfGuard.js');
 
   let secretHits = 0;
   const secretServer = http2.createServer((req, res) => { secretHits++; res.end('secret'); });
@@ -969,9 +951,9 @@ test('R-1 real socket: status-query and chunk-PUT redirects over the pinned tran
   const secretPort = secretServer.address().port;
 
   const puts = [];
-  // One server for the whole file_scope test: sequential 443 rebinds race
-  // (ECONNRESET on first connect after a prior close on this host), so all
-  // status phases share this single listener.
+  // One server for the whole file_scope test: sequential rebinds of the same
+  // port race (ECONNRESET on first connect after a prior close on this host),
+  // so all status phases share this single listener.
   let mode = 302;
   const sessionServer = https.createServer({ key: SESSION_TLS_KEY, cert: SESSION_TLS_CERT }, (req, res) => {
     const chunks = [];
@@ -999,9 +981,11 @@ test('R-1 real socket: status-query and chunk-PUT redirects over the pinned tran
       }
     });
   });
-  await listen443(sessionServer);
+  const sessionPort = await listenOnAssignedLoopbackPort(sessionServer);
+  assert.notEqual(sessionPort, 443, 'the fixture must not depend on a privileged port');
   try {
-    const pinnedTestTransport = createPinnedTransport({
+    const pinnedTestTransport = createLoopbackSessionTransport({
+      port: sessionPort,
       dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
       allowPrivateHosts: true,
       ca: SESSION_TLS_CERT,
