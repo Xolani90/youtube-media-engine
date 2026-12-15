@@ -86,6 +86,16 @@ for (const [label, files] of blocks) {
   const counts = m ? `tests=${m[1]} pass=${m[2]} fail=${m[3]} skipped=${m[4]}` : 'counts=unparsed';
   const secs = Math.round((Date.now() - started) / 1000);
   console.log(`${label} exit=${result.status} durationSec=${secs} ${counts}`);
+  if (result.status !== 0) {
+    // Diagnosability (cycle 11, from run 49348933738): the 4 KB tail
+    // below loses most failure names; surface every `not ok` line
+    // (bounded) so a remote failure is attributable from the job log
+    // alone, without needing per-block artifacts.
+    const failLines = out.split(/\r?\n/).filter((l) => /^not ok /.test(l) || /failureType:/.test(l));
+    console.log(`${label} failures: ${failLines.length} failure line(s) (first 200 shown)`);
+    for (const l of failLines.slice(0, 200)) console.log(l.slice(0, 240));
+    if (result.error) console.log(`${label} spawn error: ${result.error.message}`);
+  }
   process.stdout.write(out.slice(-4000));
   if (logDir) {
     fs.writeFileSync(path.join(logDir, `${label}.log`), out);

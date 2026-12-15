@@ -43,4 +43,15 @@ jobs:
           ffmpeg -hide_banner -filters | grep -i drawtext
 
       - name: Run tests (chunked sequential; see scripts/ci-full-suite.mjs)
+        env:
+          AME_CI_LOG_DIR: ${{ github.workspace }}/ci-logs
         run: node scripts/ci-full-suite.mjs
+
+      - name: Upload per-block CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-block-logs-${{ github.run_id }}
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14
