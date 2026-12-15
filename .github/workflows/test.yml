@@ -31,7 +31,10 @@ jobs:
       - name: Install ffmpeg and espeak-ng
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg espeak-ng
+          # fonts-dejavu-core + fontconfig pinned explicitly: burned-in caption
+          # rendering names DejaVu Sans (src/media/constants.js CAPTION_DEFAULTS);
+          # its presence must not depend on runner-image accidents (Cycle 14).
+          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core fontconfig
 
       - name: Install dependencies
         run: npm ci
@@ -39,8 +42,13 @@ jobs:
       - name: Confirm required tools (fails if any is missing)
         run: |
           set -eo pipefail
-          command -v ffmpeg ffprobe espeak-ng
+          command -v ffmpeg ffprobe espeak-ng fc-match
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+          espeak-ng --version | head -1
+          fc-match 'DejaVu Sans'
           ffmpeg -hide_banner -filters | grep -i drawtext
+          ffmpeg -hide_banner -filters | grep -i subtitles
 
       - name: Run tests (chunked sequential; see scripts/ci-full-suite.mjs)
         env:

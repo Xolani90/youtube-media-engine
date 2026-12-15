@@ -174,7 +174,12 @@ class FakeAssetProvider extends AssetSourceProvider {
 
 function makeFixtureImage(dir) {
   const location = path.join(dir, 'asset.png');
-  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', 'color=c=blue:s=64x64:d=1', '-frames:v', '1', '-y', location], { stdio: ['ignore', 'pipe', 'pipe'] });
+  // Patterned, not a flat colour: the blocking video QC rightly rejects a flat
+  // still held under narration (frozen-with-audio on the CI ffmpeg 6.1 stack;
+  // same fixture pattern as media-production-pipeline-e2e). These rehearsals
+  // exercise chain/authorization semantics, not QC rejection of flat footage;
+  // that behaviour remains covered by media-qa-pipeline's all-black test.
+  execFileSync('ffmpeg', ['-f', 'lavfi', '-i', `testsrc2=s=64x64:d=1,hue=h=${('blue'.charCodeAt(0) * 37) % 360}`, '-frames:v', '1', '-y', location], { stdio: ['ignore', 'pipe', 'pipe'] });
   return location;
 }
 
