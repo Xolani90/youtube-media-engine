@@ -56,7 +56,12 @@ concurrency:
 
 jobs:
   run:
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 (Cycle 19): this workflow renders media and runs the
+    # blocking video QC in production, and QC verdicts are proven sensitive
+    # to the FFmpeg build (Cycles 13-14: ffmpeg 6.1 blocks flat stills that
+    # ffmpeg 8/9 pass). ubuntu-latest floats to new OS/FFmpeg versions
+    # without notice; ubuntu-24.04 matches the tested CI environment.
+    runs-on: ubuntu-24.04
     # Bound a hung run (e.g. a retrieval body that never completes) so it
     # cannot hold the concurrency group for GitHub's 6-hour default. A
     # timeout is a cancellation: it can leave a RUNNING guard row that makes
@@ -143,13 +148,32 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Exact patch (Cycle 19), matching test.yml: '20' floats to whatever
+          # 20.x is current at run time.
+          node-version: '20.20.2'
 
-      - name: Install espeak-ng (required by Media Production narration; see README)
+      - name: Install pinned media toolchain (ffmpeg, espeak-ng, fonts)
         run: |
           sudo apt-get update
-          sudo apt-get install -y espeak-ng
-          sudo apt-get install -y ffmpeg
+          # Exact versions (Cycle 19), identical to test.yml: QC/rendering
+          # verdicts are FFmpeg-build-sensitive, so a silent noble-updates
+          # bump must fail loudly here (and be bumped deliberately) rather
+          # than drift production behaviour. fonts-dejavu-core/fontconfig
+          # are explicit because burned-in captions name DejaVu Sans
+          # (src/media/constants.js CAPTION_DEFAULTS) -- presence must not
+          # depend on runner-image accidents (cf. test.yml, Cycle 14).
+          sudo apt-get install -y ffmpeg=7:6.1.1-3ubuntu5 espeak-ng=1.51+dfsg-12build1 fonts-dejavu-core fontconfig
+
+      - name: Confirm required tools (fails if any is missing)
+        run: |
+          set -eo pipefail
+          command -v ffmpeg ffprobe espeak-ng fc-match
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+          espeak-ng --version | head -1
+          fc-match 'DejaVu Sans'
+          ffmpeg -hide_banner -filters | grep -i drawtext
+          ffmpeg -hide_banner -filters | grep -i subtitles
 
       - name: Install dependencies
         run: npm ci

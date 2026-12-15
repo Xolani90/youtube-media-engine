@@ -26,7 +26,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '20'
+          # Exact patch (Cycle 19), matching scheduled-run.yml: '20' floats.
+          node-version: '20.20.2'
 
       - name: Install ffmpeg and espeak-ng
         run: |
@@ -34,7 +35,11 @@ jobs:
           # fonts-dejavu-core + fontconfig pinned explicitly: burned-in caption
           # rendering names DejaVu Sans (src/media/constants.js CAPTION_DEFAULTS);
           # its presence must not depend on runner-image accidents (Cycle 14).
-          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core fontconfig
+          # FFmpeg/espeak exact versions (Cycle 19), identical to
+          # scheduled-run.yml: QC verdicts are FFmpeg-build-sensitive, so a
+          # silent noble-updates bump must fail loudly here instead of
+          # drifting what "green" means.
+          sudo apt-get install -y ffmpeg=7:6.1.1-3ubuntu5 espeak-ng=1.51+dfsg-12build1 fonts-dejavu-core fontconfig
 
       - name: Install dependencies
         run: npm ci
